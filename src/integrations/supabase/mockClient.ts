@@ -1,4 +1,5 @@
 import type { AuthChangeEvent, Session, SupabaseClient, User } from "@supabase/supabase-js";
+import { normalizeIsraeliPhone } from "@/lib/config";
 import type { Database } from "./types";
 
 type ServiceRow = Database["public"]["Tables"]["services"]["Row"];
@@ -566,11 +567,10 @@ export function createMockSupabaseClient(): SupabaseClient<Database> {
         if (fullName.length < 2 || fullName.length > 80) {
           return { data: null, error: { message: "INVALID_NAME" } };
         }
-        const stripped = rawPhone.replace(/[^0-9+]/g, "");
-        if (!/^(\+972|0)5[0-9]{8}$/.test(stripped)) {
+        const cleanPhone = normalizeIsraeliPhone(rawPhone);
+        if (!/^05[0-9]{8}$/.test(cleanPhone)) {
           return { data: null, error: { message: "INVALID_PHONE" } };
         }
-        const cleanPhone = stripped.replace(/^\+972/, "0");
         if (notes && notes.length > 300) {
           return { data: null, error: { message: "INVALID_NOTES" } };
         }
@@ -685,21 +685,79 @@ export function createMockSupabaseClient(): SupabaseClient<Database> {
         };
       }
 
+      if (fn === "register_customer") {
+        const fullName = String(args["_full_name"] ?? "").trim();
+        const cleanPhone = normalizeIsraeliPhone(String(args["_phone"] ?? ""));
+        const langArg = args["_language"] === "he" ? "he" : "ar";
+
+        if (fullName.length < 2 || fullName.length > 80) {
+          return { data: null, error: { message: "INVALID_NAME" } };
+        }
+        if (!/^05[0-9]{8}$/.test(cleanPhone)) {
+          return { data: null, error: { message: "INVALID_PHONE" } };
+        }
+
+        let cust = state.customers.find((c) => normalizeIsraeliPhone(c.phone) === cleanPhone);
+        let isNew = false;
+        if (!cust) {
+          isNew = true;
+          cust = {
+            id: makeUuid(),
+            member_no: state.nextMemberNo++,
+            full_name: fullName,
+            phone: cleanPhone,
+            language: langArg,
+            completed_visits: 0,
+            rewards_redeemed: 0,
+            created_at: new Date().toISOString(),
+            last_visit: null,
+          };
+          state.customers.push(cust);
+        } else {
+          cust.full_name = fullName;
+          cust.language = langArg;
+        }
+        saveState(state);
+        const threshold = 10;
+        const stamps = cust.completed_visits - cust.rewards_redeemed * threshold;
+        return {
+          data: {
+            id: cust.id,
+            full_name: cust.full_name,
+            member_no: cust.member_no,
+            phone: cust.phone,
+            completed_visits: cust.completed_visits,
+            threshold,
+            stamps,
+            reward_available: stamps >= threshold,
+            rewards_redeemed: cust.rewards_redeemed,
+            is_new: isNew,
+          },
+          error: null,
+        };
+      }
+
       if (fn === "get_vip_card") {
-        const cleanPhone = String(args["_phone"] ?? "")
-          .replace(/[^0-9+]/g, "")
-          .replace(/^\+972/, "0");
-        const memberNo = Number(args["_member_no"]);
+        const cleanPhone = normalizeIsraeliPhone(String(args["_phone"] ?? ""));
+        const rawMember = args["_member_no"];
+        const memberNo =
+          rawMember !== undefined && rawMember !== null && String(rawMember).trim() !== ""
+            ? Number(rawMember)
+            : 0;
         const cust = state.customers.find(
-          (c) => c.phone === cleanPhone && c.member_no === memberNo,
+          (c) =>
+            normalizeIsraeliPhone(c.phone) === cleanPhone &&
+            (memberNo <= 0 || Number.isNaN(memberNo) || c.member_no === memberNo),
         );
         if (!cust) return { data: null, error: null };
         const threshold = 10;
         const stamps = cust.completed_visits - cust.rewards_redeemed * threshold;
         return {
           data: {
+            id: cust.id,
             full_name: cust.full_name,
             member_no: cust.member_no,
+            phone: cust.phone,
             completed_visits: cust.completed_visits,
             threshold,
             stamps,
