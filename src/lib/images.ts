@@ -6,7 +6,7 @@ import kidsParty from "@/assets/images/barber_kids_party_1795920147046.jpg";
 import fade from "@/assets/images/barber_fade_1795920145577.jpg";
 import blackMask from "@/assets/images/barber_black_mask_1795920146624.jpg";
 import salon from "@/assets/images/barber_salon_1795920146489.jpg";
-
+import salon from "@/assets/images/cc.jpg";
 export const IMAGES: Record<string, string> = {
   team,
   kid,
