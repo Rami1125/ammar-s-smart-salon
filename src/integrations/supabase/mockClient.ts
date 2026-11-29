@@ -1,81 +1,23 @@
-import type { Session } from "@supabase/supabase-js";
+import type { AuthChangeEvent, Session, SupabaseClient, User } from "@supabase/supabase-js";
 import type { Database } from "./types";
 
-type Tables = Database["public"]["Tables"];
-type ServiceRow = Tables["services"]["Row"];
-type ProductRow = Tables["products"]["Row"];
-type WorkingDayRow = Tables["working_days"]["Row"];
-type CustomerRow = Tables["customers"]["Row"];
-type AppointmentRow = Tables["appointments"]["Row"];
-type AppointmentProductRow = Tables["appointment_products"]["Row"];
-type BlockedTimeRow = Tables["blocked_times"]["Row"];
-type BusinessSettingsRow = Tables["business_settings"]["Row"];
+type ServiceRow = Database["public"]["Tables"]["services"]["Row"];
+type ProductRow = Database["public"]["Tables"]["products"]["Row"];
+type WorkingDayRow = Database["public"]["Tables"]["working_days"]["Row"];
+type CustomerRow = Database["public"]["Tables"]["customers"]["Row"];
+type AppointmentRow = Database["public"]["Tables"]["appointments"]["Row"];
+type AppointmentProductRow = Database["public"]["Tables"]["appointment_products"]["Row"];
+type BlockedTimeRow = Database["public"]["Tables"]["blocked_times"]["Row"];
 type ApptStatus = Database["public"]["Enums"]["appt_status"];
 
-function todayInIsrael(): string {
-  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Jerusalem" }).format(new Date());
+interface MockUserRecord {
+  id: string;
+  email: string;
+  password: string;
+  isAdmin: boolean;
 }
 
-function addDays(day: string, offset: number): string {
-  const dt = new Date(`${day}T00:00:00Z`);
-  dt.setUTCDate(dt.getUTCDate() + offset);
-  return dt.toISOString().slice(0, 10);
-}
-
-function israelLocalToDate(day: string, time: string): Date {
-  const [y = 2026, m = 1, d = 1] = day.split("-").map(Number);
-  const [hh = 0, mm = 0] = time.split(":").map(Number);
-  const utcGuess = new Date(Date.UTC(y, m - 1, d, hh, mm, 0));
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Jerusalem",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  }).formatToParts(utcGuess);
-  const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? 0);
-  const hourVal = get("hour") === 24 ? 0 : get("hour");
-  const shown = Date.UTC(get("year"), get("month") - 1, get("day"), hourVal, get("minute"));
-  const diff = shown - utcGuess.getTime();
-  return new Date(utcGuess.getTime() - diff);
-}
-
-function formatTimeIsrael(dt: Date): string {
-  return new Intl.DateTimeFormat("en-GB", {
-    timeZone: "Asia/Jerusalem",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  }).format(dt);
-}
-
-function makeUuid(): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return crypto.randomUUID();
-  }
-  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
-    const r = (Math.random() * 16) | 0;
-    const v = c === "x" ? r : (r & 0x3) | 0x8;
-    return v.toString(16);
-  });
-}
-
-function makeCode(): string {
-  return Math.random().toString(36).slice(2, 8).toUpperCase().padEnd(6, "A");
-}
-
-function cleanPhone(raw: string): string {
-  return raw.replace(/[^0-9+]/g, "").replace(/^\+972/, "0");
-}
-
-function rangesOverlap(aStart: number, aEnd: number, bStart: number, bEnd: number): boolean {
-  return aStart < bEnd && bStart < aEnd;
-}
-
-interface MockStore {
-  settings: BusinessSettingsRow;
+interface MockState {
   services: ServiceRow[];
   products: ProductRow[];
   working_days: WorkingDayRow[];
@@ -83,17 +25,74 @@ interface MockStore {
   appointments: AppointmentRow[];
   appointment_products: AppointmentProductRow[];
   blocked_times: BlockedTimeRow[];
+  users: MockUserRecord[];
+  currentUserId: string | null;
   nextMemberNo: number;
-  session: Session | null;
-  authListeners: Set<(event: string, session: Session | null) => void>;
 }
 
-function createInitialStore(): MockStore {
-  const today = todayInIsrael();
+const STORAGE_KEY = "ammar_salon_mock_db_v1";
+
+function israelToday(): string {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Jerusalem" }).format(new Date());
+}
+
+function addDaysToDay(day: string, offset: number): string {
+  const [y, m, d] = day.split("-").map(Number);
+  const dt = new Date(Date.UTC(y ?? 2026, (m ?? 1) - 1, (d ?? 1) + offset));
+  return dt.toISOString().slice(0, 10);
+}
+
+function israelOffsetMinutes(utcMs: number): number {
+  const d = new Date(utcMs);
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Jerusalem",
+    timeZoneName: "shortOffset",
+  }).formatToParts(d);
+  const tz = parts.find((p) => p.type === "timeZoneName")?.value ?? "GMT+2";
+  const m = /GMT([+-])(\d{1,2})(?::(\d{2}))?/.exec(tz);
+  if (!m) return 120;
+  const sign = m[1] === "-" ? -1 : 1;
+  return sign * (Number(m[2] ?? 0) * 60 + Number(m[3] ?? 0));
+}
+
+function israelLocalToDate(day: string, timeHHMM: string): Date {
+  const [y, mo, da] = day.split("-").map(Number);
+  const [hh, mm] = timeHHMM.split(":").map(Number);
+  const approxUtc = Date.UTC(y ?? 2026, (mo ?? 1) - 1, da ?? 1, hh ?? 0, mm ?? 0, 0);
+  const offsetMin = israelOffsetMinutes(approxUtc);
+  return new Date(approxUtc - offsetMin * 60_000);
+}
+
+function formatIsraelHHMM(d: Date): string {
+  return new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Jerusalem",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).format(d);
+}
+
+function makeUuid(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+    const r = Math.floor(Math.random() * 16);
+    const v = c === "x" ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
+function makeCode(): string {
+  return Math.random().toString(16).slice(2, 8).toUpperCase().padEnd(6, "0");
+}
+
+function createSeedState(): MockState {
+  const today = israelToday();
   const workingDays: WorkingDayRow[] = Array.from({ length: 7 }, (_, i) => ({
-    day: addDays(today, i),
+    day: addDaysToDay(today, i),
     open_time: "09:00:00",
-    close_time: "20:00:00",
+    close_time: "19:00:00",
     updated_at: new Date().toISOString(),
   }));
 
@@ -140,7 +139,7 @@ function createInitialStore(): MockStore {
       duration_min: 40,
       active: true,
       sort: 4,
-      image_key: "salon",
+      image_key: "team",
     },
     {
       id: "11111111-1111-4111-8111-111111111105",
@@ -181,107 +180,136 @@ function createInitialStore(): MockStore {
       price: 40,
       active: true,
       sort: 3,
-      image_key: "gel",
+      image_key: "salon",
     },
   ];
 
-  const sampleCustomer: CustomerRow = {
-    id: "33333333-3333-4333-8333-333333333301",
-    member_no: 1,
-    full_name: "أحمد منصور",
-    phone: "0521234567",
-    language: "ar",
-    completed_visits: 7,
-    rewards_redeemed: 0,
-    created_at: new Date().toISOString(),
-    last_visit: new Date().toISOString(),
-  };
-
   return {
-    settings: {
-      id: true,
-      default_duration_min: 20,
-      vip_threshold: 10,
-      fixed_rest_day: "NONE",
-      hours_mode: "CUSTOM",
-      whatsapp: "+972525887877",
-      location: "Tayibe, Israel",
-      timezone: "Asia/Jerusalem",
-      vip_reward_ar: "حلاقة مجانية",
-      vip_reward_he: "תספורת חינם",
-    },
     services,
     products,
     working_days: workingDays,
-    customers: [sampleCustomer],
+    customers: [],
     appointments: [],
     appointment_products: [],
     blocked_times: [],
-    nextMemberNo: 2,
-    session: null,
-    authListeners: new Set(),
+    users: [],
+    currentUserId: null,
+    nextMemberNo: 1,
   };
 }
 
-let sharedStore: MockStore | undefined;
-function getStore(): MockStore {
-  if (!sharedStore) {
-    sharedStore = createInitialStore();
+let memoryState: MockState | null = null;
+
+function loadState(): MockState {
+  if (typeof window === "undefined") {
+    if (!memoryState) memoryState = createSeedState();
+    return memoryState;
   }
-  return sharedStore;
+  if (memoryState) return memoryState;
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      memoryState = JSON.parse(raw) as MockState;
+      return memoryState;
+    }
+  } catch {
+    // ignore storage read failures
+  }
+  memoryState = createSeedState();
+  saveState(memoryState);
+  return memoryState;
 }
 
-type QueryFilter =
-  | { kind: "eq"; col: string; val: unknown }
-  | { kind: "gte"; col: string; val: unknown }
-  | { kind: "lt"; col: string; val: unknown };
+function saveState(state: MockState): void {
+  memoryState = state;
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch {
+      // ignore storage write failures
+    }
+  }
+}
 
-type QueryResult = {
-  data: unknown;
+function makeSession(userRec: MockUserRecord): Session {
+  const user: User = {
+    id: userRec.id,
+    app_metadata: { provider: "email" },
+    user_metadata: {},
+    aud: "authenticated",
+    created_at: new Date().toISOString(),
+    email: userRec.email,
+  };
+  return {
+    access_token: `mock-token-${userRec.id}`,
+    refresh_token: `mock-refresh-${userRec.id}`,
+    expires_in: 3600,
+    token_type: "bearer",
+    user,
+  };
+}
+
+type AuthListener = (event: AuthChangeEvent, session: Session | null) => void;
+const authListeners = new Set<AuthListener>();
+
+function emitAuth(event: AuthChangeEvent, session: Session | null) {
+  for (const cb of authListeners) {
+    try {
+      cb(event, session);
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
+function overlaps(aStartMs: number, aEndMs: number, bStartMs: number, bEndMs: number): boolean {
+  return aStartMs < bEndMs && bStartMs < aEndMs;
+}
+
+function timeToMinutes(t: string): number {
+  const [hh, mm] = t.slice(0, 5).split(":").map(Number);
+  return (hh ?? 0) * 60 + (mm ?? 0);
+}
+
+type QueryResponse<T> = {
+  data: T;
   error: { message: string } | null;
   count?: number;
 };
 
-function compareValues(a: unknown, b: unknown): number {
-  if (typeof a === "number" && typeof b === "number") return a - b;
-  return String(a ?? "").localeCompare(String(b ?? ""));
-}
+class MockQueryBuilder<T extends Record<string, unknown>> implements PromiseLike<
+  QueryResponse<T[]>
+> {
+  private readonly table: keyof Pick<
+    MockState,
+    "services" | "products" | "working_days" | "customers" | "appointments" | "blocked_times"
+  >;
+  private filters: Array<(row: Record<string, unknown>) => boolean> = [];
+  private orderBy: { column: string; ascending: boolean } | null = null;
+  private limitVal: number | null = null;
+  private selectOpts: { count?: "exact"; head?: boolean } = {};
+  private selectClause = "*";
+  private op: "select" | "insert" | "update" | "upsert" | "delete" = "select";
+  private payload: unknown = null;
 
-function getField(row: Record<string, unknown>, col: string): unknown {
-  return row[col];
-}
-
-class MockTableBuilder implements PromiseLike<QueryResult> {
-  private readonly table: string;
-  private readonly store: MockStore;
-  private op: "select" | "insert" | "upsert" | "update" | "delete" = "select";
-  private selectStr = "*";
-  private selectOpts: { count?: "exact"; head?: boolean } | undefined;
-  private payload: unknown;
-  private filters: QueryFilter[] = [];
-  private orderBy: { col: string; ascending: boolean } | undefined;
-  private limitCount: number | undefined;
-
-  constructor(table: string, store: MockStore) {
+  constructor(
+    table: keyof Pick<
+      MockState,
+      "services" | "products" | "working_days" | "customers" | "appointments" | "blocked_times"
+    >,
+  ) {
     this.table = table;
-    this.store = store;
   }
 
   select(columns = "*", opts?: { count?: "exact"; head?: boolean }) {
     this.op = "select";
-    this.selectStr = columns;
-    this.selectOpts = opts;
+    this.selectClause = columns;
+    if (opts) this.selectOpts = opts;
     return this;
   }
 
-  insert(values: Record<string, unknown>) {
+  insert(values: Record<string, unknown> | Record<string, unknown>[]) {
     this.op = "insert";
-    this.payload = values;
-    return this;
-  }
-
-  upsert(values: Record<string, unknown>) {
-    this.op = "upsert";
     this.payload = values;
     return this;
   }
@@ -292,552 +320,541 @@ class MockTableBuilder implements PromiseLike<QueryResult> {
     return this;
   }
 
+  upsert(values: Record<string, unknown> | Record<string, unknown>[]) {
+    this.op = "upsert";
+    this.payload = values;
+    return this;
+  }
+
   delete() {
     this.op = "delete";
     return this;
   }
 
-  eq(col: string, val: unknown) {
-    this.filters.push({ kind: "eq", col, val });
+  eq(column: string, value: unknown) {
+    this.filters.push((row) => row[column] === value);
     return this;
   }
 
-  gte(col: string, val: unknown) {
-    this.filters.push({ kind: "gte", col, val });
+  gte(column: string, value: string) {
+    this.filters.push((row) => String(row[column] ?? "") >= value);
     return this;
   }
 
-  lt(col: string, val: unknown) {
-    this.filters.push({ kind: "lt", col, val });
+  lt(column: string, value: string) {
+    this.filters.push((row) => String(row[column] ?? "") < value);
     return this;
   }
 
-  order(col: string, opts?: { ascending?: boolean }) {
-    this.orderBy = { col, ascending: opts?.ascending !== false };
+  order(column: string, opts?: { ascending?: boolean }) {
+    this.orderBy = { column, ascending: opts?.ascending !== false };
     return this;
   }
 
   limit(n: number) {
-    this.limitCount = n;
+    this.limitVal = n;
     return this;
   }
 
-  then<TResult1 = QueryResult, TResult2 = never>(
-    onfulfilled?: ((value: QueryResult) => TResult1 | PromiseLike<TResult1>) | null,
-    onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
-  ): Promise<TResult1 | TResult2> {
-    return this.execute().then(onfulfilled, onrejected);
-  }
-
-  private getRows(): Record<string, unknown>[] {
-    switch (this.table) {
-      case "services":
-        return this.store.services as unknown as Record<string, unknown>[];
-      case "products":
-        return this.store.products as unknown as Record<string, unknown>[];
-      case "working_days":
-        return this.store.working_days as unknown as Record<string, unknown>[];
-      case "customers":
-        return this.store.customers as unknown as Record<string, unknown>[];
-      case "appointments":
-        return this.store.appointments as unknown as Record<string, unknown>[];
-      case "appointment_products":
-        return this.store.appointment_products as unknown as Record<string, unknown>[];
-      case "blocked_times":
-        return this.store.blocked_times as unknown as Record<string, unknown>[];
-      case "business_settings":
-        return [this.store.settings as unknown as Record<string, unknown>];
-      default:
-        return [];
-    }
-  }
-
-  private setRows(rows: Record<string, unknown>[]) {
-    switch (this.table) {
-      case "services":
-        this.store.services = rows as unknown as ServiceRow[];
-        break;
-      case "products":
-        this.store.products = rows as unknown as ProductRow[];
-        break;
-      case "working_days":
-        this.store.working_days = rows as unknown as WorkingDayRow[];
-        break;
-      case "customers":
-        this.store.customers = rows as unknown as CustomerRow[];
-        break;
-      case "appointments":
-        this.store.appointments = rows as unknown as AppointmentRow[];
-        break;
-      case "blocked_times":
-        this.store.blocked_times = rows as unknown as BlockedTimeRow[];
-        break;
-    }
-  }
-
-  private matches(row: Record<string, unknown>): boolean {
-    for (const f of this.filters) {
-      const v = getField(row, f.col);
-      if (f.kind === "eq" && v !== f.val) return false;
-      if (f.kind === "gte" && compareValues(v, f.val) < 0) return false;
-      if (f.kind === "lt" && compareValues(v, f.val) >= 0) return false;
-    }
-    return true;
-  }
-
-  private hydrateRow(row: Record<string, unknown>): Record<string, unknown> {
-    if (this.table !== "appointments") return { ...row };
-    const hydrated: Record<string, unknown> = { ...row };
-    if (this.selectStr.includes("customers(")) {
-      const cust = this.store.customers.find((c) => c.id === row["customer_id"]) ?? null;
-      hydrated["customers"] = cust
-        ? {
-            full_name: cust.full_name,
-            phone: cust.phone,
-            completed_visits: cust.completed_visits,
-          }
-        : null;
-    }
-    if (this.selectStr.includes("services(")) {
-      const svc = this.store.services.find((s) => s.id === row["service_id"]) ?? null;
-      hydrated["services"] = svc ? { name_ar: svc.name_ar, name_he: svc.name_he } : null;
-    }
-    if (this.selectStr.includes("appointment_products(")) {
-      const links = this.store.appointment_products.filter((ap) => ap.appointment_id === row["id"]);
-      hydrated["appointment_products"] = links.map((ap) => {
-        const prod = this.store.products.find((p) => p.id === ap.product_id) ?? null;
-        return {
-          products: prod ? { name_ar: prod.name_ar, name_he: prod.name_he } : null,
-        };
-      });
-    }
-    return hydrated;
-  }
-
-  private async execute(): Promise<QueryResult> {
-    const rows = this.getRows();
-
-    if (this.op === "select") {
-      let matched = rows.filter((r) => this.matches(r));
-      if (this.orderBy) {
-        const { col, ascending } = this.orderBy;
-        matched = [...matched].sort((a, b) => {
-          const cmp = compareValues(getField(a, col), getField(b, col));
-          return ascending ? cmp : -cmp;
-        });
-      }
-      if (this.limitCount !== undefined) {
-        matched = matched.slice(0, this.limitCount);
-      }
-      const totalCount = matched.length;
-      if (this.selectOpts?.head) {
-        return { data: null, error: null, count: totalCount };
-      }
-      const out = matched.map((r) => this.hydrateRow(r));
-      if (this.selectOpts?.count === "exact") {
-        return { data: out, error: null, count: totalCount };
-      }
-      return { data: out, error: null };
-    }
-
+  private run(): QueryResponse<T[]> {
+    const state = loadState();
     if (this.op === "insert") {
-      const item = { ...(this.payload as Record<string, unknown>) };
-      if (!item["id"]) item["id"] = makeUuid();
-      if (this.table === "services" && item["active"] === undefined) item["active"] = true;
-      if (this.table === "services" && item["image_key"] === undefined) item["image_key"] = null;
-      if (this.table === "products" && item["active"] === undefined) item["active"] = true;
-      if (this.table === "products" && item["image_key"] === undefined) item["image_key"] = null;
-      rows.push(item);
-      return { data: [item], error: null };
+      const items = Array.isArray(this.payload) ? this.payload : [this.payload];
+      const rows = state[this.table] as unknown as Record<string, unknown>[];
+      const inserted: Record<string, unknown>[] = [];
+      for (const raw of items) {
+        const item = { ...(raw as Record<string, unknown>) };
+        if (this.table !== "working_days" && !item["id"]) {
+          item["id"] = makeUuid();
+        }
+        if (
+          (this.table === "services" || this.table === "products") &&
+          item["active"] === undefined
+        ) {
+          item["active"] = true;
+        }
+        if (this.table === "services" && item["image_key"] === undefined) {
+          item["image_key"] = null;
+        }
+        if (this.table === "products" && item["image_key"] === undefined) {
+          item["image_key"] = null;
+        }
+        rows.push(item);
+        inserted.push(item);
+      }
+      saveState(state);
+      return { data: inserted as T[], error: null };
     }
 
     if (this.op === "upsert") {
-      const item = { ...(this.payload as Record<string, unknown>) };
-      if (this.table === "working_days") {
-        const idx = rows.findIndex((r) => r["day"] === item["day"]);
+      const items = Array.isArray(this.payload) ? this.payload : [this.payload];
+      const rows = state[this.table] as unknown as Record<string, unknown>[];
+      const keyCol = this.table === "working_days" ? "day" : "id";
+      for (const raw of items) {
+        const item = { ...(raw as Record<string, unknown>) };
+        const idx = rows.findIndex((r) => r[keyCol] === item[keyCol]);
         if (idx >= 0) {
           rows[idx] = { ...rows[idx], ...item };
         } else {
           rows.push(item);
         }
-      } else {
-        rows.push(item);
       }
-      return { data: [item], error: null };
+      saveState(state);
+      return { data: items as T[], error: null };
     }
 
     if (this.op === "update") {
       const patch = this.payload as Record<string, unknown>;
+      const rows = state[this.table] as unknown as Record<string, unknown>[];
+      const updated: Record<string, unknown>[] = [];
       for (let i = 0; i < rows.length; i++) {
-        const current = rows[i];
-        if (current && this.matches(current)) {
-          rows[i] = { ...current, ...patch };
+        const r = rows[i];
+        if (r && this.filters.every((fn) => fn(r))) {
+          const next = { ...r, ...patch };
+          rows[i] = next;
+          updated.push(next);
         }
       }
-      return { data: null, error: null };
+      saveState(state);
+      return { data: updated as T[], error: null };
     }
 
     if (this.op === "delete") {
-      const kept = rows.filter((r) => !this.matches(r));
-      this.setRows(kept);
-      return { data: null, error: null };
+      const rows = state[this.table] as unknown as Record<string, unknown>[];
+      const kept = rows.filter((r) => !this.filters.every((fn) => fn(r)));
+      (state[this.table] as unknown as Record<string, unknown>[]) = kept;
+      saveState(state);
+      return { data: [] as T[], error: null };
     }
 
-    return { data: null, error: null };
+    let rows = [...(state[this.table] as unknown as Record<string, unknown>[])];
+    rows = rows.filter((r) => this.filters.every((fn) => fn(r)));
+
+    if (this.table === "appointments" && this.selectClause.includes("customers(")) {
+      rows = rows.map((a) => {
+        const cust = state.customers.find((c) => c.id === a["customer_id"]) ?? null;
+        const svc = state.services.find((s) => s.id === a["service_id"]) ?? null;
+        const apProds = state.appointment_products
+          .filter((ap) => ap.appointment_id === a["id"])
+          .map((ap) => ({
+            products: state.products.find((p) => p.id === ap.product_id) ?? null,
+          }));
+        return {
+          ...a,
+          customers: cust
+            ? {
+                full_name: cust.full_name,
+                phone: cust.phone,
+                completed_visits: cust.completed_visits,
+              }
+            : null,
+          services: svc ? { name_ar: svc.name_ar, name_he: svc.name_he } : null,
+          appointment_products: apProds,
+        };
+      });
+    }
+
+    if (this.orderBy) {
+      const { column, ascending } = this.orderBy;
+      rows.sort((a, b) => {
+        const av = a[column];
+        const bv = b[column];
+        if (typeof av === "number" && typeof bv === "number") {
+          return ascending ? av - bv : bv - av;
+        }
+        const as = String(av ?? "");
+        const bs = String(bv ?? "");
+        return ascending ? as.localeCompare(bs) : bs.localeCompare(as);
+      });
+    }
+
+    const totalCount = rows.length;
+    if (this.limitVal !== null) {
+      rows = rows.slice(0, this.limitVal);
+    }
+
+    if (this.selectOpts.head) {
+      return { data: [] as T[], count: totalCount, error: null };
+    }
+    return { data: rows as T[], count: totalCount, error: null };
+  }
+
+  then<TResult1 = QueryResponse<T[]>, TResult2 = never>(
+    onfulfilled?: ((value: QueryResponse<T[]>) => TResult1 | PromiseLike<TResult1>) | null,
+    onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
+  ): Promise<TResult1 | TResult2> {
+    return Promise.resolve(this.run()).then(onfulfilled, onrejected);
   }
 }
 
-function makeMockSession(email: string): Session {
-  const userId = "00000000-0000-4000-8000-000000000001";
-  return {
-    access_token: "mock-admin-token",
-    refresh_token: "mock-refresh-token",
-    expires_in: 3600,
-    expires_at: Math.floor(Date.now() / 1000) + 3600,
-    token_type: "bearer",
-    user: {
-      id: userId,
-      aud: "authenticated",
-      role: "authenticated",
-      email,
-      app_metadata: {},
-      user_metadata: {},
-      created_at: new Date().toISOString(),
-    },
-  };
-}
-
-export function createMockSupabaseClient() {
-  const store = getStore();
-
-  const notifyAuth = (event: string, session: Session | null) => {
-    for (const cb of store.authListeners) {
-      cb(event, session);
-    }
-  };
-
-  return {
+export function createMockSupabaseClient(): SupabaseClient<Database> {
+  const client = {
     from(table: string) {
-      return new MockTableBuilder(table, store);
+      return new MockQueryBuilder(
+        table as keyof Pick<
+          MockState,
+          "services" | "products" | "working_days" | "customers" | "appointments" | "blocked_times"
+        >,
+      );
     },
 
-    async rpc(fn: string, args: Record<string, unknown> = {}): Promise<QueryResult> {
-      try {
-        if (fn === "get_availability") {
-          const day = String(args["_day"] ?? "");
-          const serviceId = String(args["_service_id"] ?? "");
-          const wd = store.working_days.find((w) => w.day === day);
-          if (!wd) return { data: [], error: null };
+    async rpc(fn: string, args: Record<string, unknown> = {}) {
+      const state = loadState();
+      const nowMs = Date.now();
 
-          const step = store.settings.default_duration_min;
-          const svc = store.services.find((s) => s.id === serviceId && s.active);
-          const dur = svc ? svc.duration_min : step;
+      if (fn === "get_availability") {
+        const day = String(args["_day"] ?? "");
+        const serviceId = String(args["_service_id"] ?? "");
+        const wd = state.working_days.find((w) => w.day === day);
+        if (!wd) return { data: [], error: null };
 
-          let cursor = israelLocalToDate(day, wd.open_time);
-          const closeTs = israelLocalToDate(day, wd.close_time);
-          const nowMs = Date.now();
-          const out: { slot_time: string; starts_at: string; state: string }[] = [];
+        const svc = state.services.find((s) => s.id === serviceId && s.active);
+        const step = 20;
+        const dur = svc?.duration_min ?? step;
+        const startMin = timeToMinutes(wd.open_time);
+        const closeMin = timeToMinutes(wd.close_time);
 
-          while (cursor.getTime() + dur * 60_000 <= closeTs.getTime()) {
-            const startMs = cursor.getTime();
-            const endMs = startMs + dur * 60_000;
-            let state = "free";
-            if (startMs <= nowMs) {
-              state = "past";
-            } else if (
-              store.blocked_times.some((b) =>
-                rangesOverlap(
-                  new Date(b.starts_at).getTime(),
-                  new Date(b.ends_at).getTime(),
-                  startMs,
-                  endMs,
-                ),
-              )
-            ) {
-              state = "blocked";
-            } else if (
-              store.appointments.some(
-                (a) =>
-                  a.status !== "CANCELLED" &&
-                  a.status !== "NO_SHOW" &&
-                  rangesOverlap(
-                    new Date(a.starts_at).getTime(),
-                    new Date(a.ends_at).getTime(),
-                    startMs,
-                    endMs,
-                  ),
-              )
-            ) {
-              state = "booked";
-            }
-            out.push({
-              slot_time: formatTimeIsrael(cursor),
-              starts_at: cursor.toISOString(),
-              state,
-            });
-            cursor = new Date(startMs + step * 60_000);
-          }
-          return { data: out, error: null };
-        }
+        const slots: Array<{ slot_time: string; starts_at: string; state: string }> = [];
+        for (let m = startMin; m + dur <= closeMin; m += step) {
+          const hh = String(Math.floor(m / 60)).padStart(2, "0");
+          const mm = String(m % 60).padStart(2, "0");
+          const slotDate = israelLocalToDate(day, `${hh}:${mm}`);
+          const tMs = slotDate.getTime();
+          const eMs = tMs + dur * 60_000;
 
-        if (fn === "book_appointment") {
-          const fullName = String(args["_full_name"] ?? "").trim();
-          if (fullName.length < 2 || fullName.length > 80) {
-            return { data: null, error: { message: "INVALID_NAME" } };
-          }
-          const cleanedPhone = cleanPhone(String(args["_phone"] ?? ""));
-          if (!/^05[0-9]{8}$/.test(cleanedPhone)) {
-            return { data: null, error: { message: "INVALID_PHONE" } };
-          }
-          const lang = args["_language"] === "he" ? "he" : "ar";
-          const notes = typeof args["_notes"] === "string" ? args["_notes"].trim() : "";
-          if (notes.length > 300) {
-            return { data: null, error: { message: "INVALID_NOTES" } };
-          }
-          const time = String(args["_time"] ?? "");
-          if (!/^[0-2][0-9]:[0-5][0-9]$/.test(time)) {
-            return { data: null, error: { message: "INVALID_TIME" } };
-          }
-          const day = String(args["_day"] ?? "");
-          const serviceId = String(args["_service_id"] ?? "");
-          const svc = store.services.find((s) => s.id === serviceId && s.active);
-          if (!svc) return { data: null, error: { message: "INVALID_SERVICE" } };
-          const wd = store.working_days.find((w) => w.day === day);
-          if (!wd) return { data: null, error: { message: "DAY_CLOSED" } };
-
-          const openDate = israelLocalToDate(day, wd.open_time);
-          const closeDate = israelLocalToDate(day, wd.close_time);
-          const startDate = israelLocalToDate(day, time);
-          const endDate = new Date(startDate.getTime() + svc.duration_min * 60_000);
-
-          if (startDate.getTime() < openDate.getTime() || endDate.getTime() > closeDate.getTime()) {
-            return { data: null, error: { message: "OUTSIDE_HOURS" } };
-          }
-          if (startDate.getTime() <= Date.now()) {
-            return { data: null, error: { message: "PAST_TIME" } };
-          }
-          if (
-            store.blocked_times.some((b) =>
-              rangesOverlap(
-                new Date(b.starts_at).getTime(),
-                new Date(b.ends_at).getTime(),
-                startDate.getTime(),
-                endDate.getTime(),
-              ),
+          let slotState = "free";
+          if (tMs <= nowMs) {
+            slotState = "past";
+          } else if (
+            state.blocked_times.some((b) =>
+              overlaps(new Date(b.starts_at).getTime(), new Date(b.ends_at).getTime(), tMs, eMs),
             )
           ) {
-            return { data: null, error: { message: "SLOT_BLOCKED" } };
-          }
-          if (
-            store.appointments.some(
+            slotState = "blocked";
+          } else if (
+            state.appointments.some(
               (a) =>
                 a.status !== "CANCELLED" &&
                 a.status !== "NO_SHOW" &&
-                rangesOverlap(
-                  new Date(a.starts_at).getTime(),
-                  new Date(a.ends_at).getTime(),
-                  startDate.getTime(),
-                  endDate.getTime(),
-                ),
+                overlaps(new Date(a.starts_at).getTime(), new Date(a.ends_at).getTime(), tMs, eMs),
             )
           ) {
-            return { data: null, error: { message: "SLOT_TAKEN" } };
+            slotState = "booked";
           }
 
-          let cust = store.customers.find((c) => c.phone === cleanedPhone);
-          if (cust) {
-            cust.full_name = fullName;
-            cust.language = lang;
-          } else {
-            cust = {
-              id: makeUuid(),
-              member_no: store.nextMemberNo++,
-              full_name: fullName,
-              phone: cleanedPhone,
-              language: lang,
-              completed_visits: 0,
-              rewards_redeemed: 0,
-              created_at: new Date().toISOString(),
-              last_visit: null,
-            };
-            store.customers.push(cust);
-          }
+          slots.push({
+            slot_time: formatIsraelHHMM(slotDate),
+            starts_at: slotDate.toISOString(),
+            state: slotState,
+          });
+        }
+        return { data: slots, error: null };
+      }
 
-          const appt: AppointmentRow = {
+      if (fn === "book_appointment") {
+        const serviceId = String(args["_service_id"] ?? "");
+        const day = String(args["_day"] ?? "");
+        const time = String(args["_time"] ?? "");
+        const fullName = String(args["_full_name"] ?? "").trim();
+        const rawPhone = String(args["_phone"] ?? "");
+        const langArg = args["_language"] === "he" ? "he" : "ar";
+        const notes = args["_notes"] ? String(args["_notes"]).trim() : null;
+        const productIds = Array.isArray(args["_product_ids"])
+          ? (args["_product_ids"] as string[])
+          : [];
+
+        if (fullName.length < 2 || fullName.length > 80) {
+          return { data: null, error: { message: "INVALID_NAME" } };
+        }
+        const stripped = rawPhone.replace(/[^0-9+]/g, "");
+        if (!/^(\+972|0)5[0-9]{8}$/.test(stripped)) {
+          return { data: null, error: { message: "INVALID_PHONE" } };
+        }
+        const cleanPhone = stripped.replace(/^\+972/, "0");
+        if (notes && notes.length > 300) {
+          return { data: null, error: { message: "INVALID_NOTES" } };
+        }
+        if (!/^[0-2][0-9]:[0-5][0-9]$/.test(time)) {
+          return { data: null, error: { message: "INVALID_TIME" } };
+        }
+
+        const svc = state.services.find((s) => s.id === serviceId && s.active);
+        if (!svc) return { data: null, error: { message: "INVALID_SERVICE" } };
+
+        const wd = state.working_days.find((w) => w.day === day);
+        if (!wd) return { data: null, error: { message: "DAY_CLOSED" } };
+
+        const reqMin = timeToMinutes(time);
+        const openMin = timeToMinutes(wd.open_time);
+        const closeMin = timeToMinutes(wd.close_time);
+        if (reqMin < openMin || reqMin + svc.duration_min > closeMin) {
+          return { data: null, error: { message: "OUTSIDE_HOURS" } };
+        }
+        if ((reqMin - openMin) % 20 !== 0) {
+          return { data: null, error: { message: "INVALID_TIME" } };
+        }
+
+        const stDate = israelLocalToDate(day, time);
+        const stMs = stDate.getTime();
+        const enMs = stMs + svc.duration_min * 60_000;
+        if (stMs <= nowMs) {
+          return { data: null, error: { message: "PAST_TIME" } };
+        }
+
+        if (
+          state.blocked_times.some((b) =>
+            overlaps(new Date(b.starts_at).getTime(), new Date(b.ends_at).getTime(), stMs, enMs),
+          )
+        ) {
+          return { data: null, error: { message: "SLOT_BLOCKED" } };
+        }
+
+        if (
+          state.appointments.some(
+            (a) =>
+              a.status !== "CANCELLED" &&
+              a.status !== "NO_SHOW" &&
+              overlaps(new Date(a.starts_at).getTime(), new Date(a.ends_at).getTime(), stMs, enMs),
+          )
+        ) {
+          return { data: null, error: { message: "SLOT_TAKEN" } };
+        }
+
+        let cust = state.customers.find((c) => c.phone === cleanPhone);
+        if (!cust) {
+          cust = {
             id: makeUuid(),
-            code: makeCode(),
-            customer_id: cust.id,
-            service_id: svc.id,
-            starts_at: startDate.toISOString(),
-            ends_at: endDate.toISOString(),
-            duration_min: svc.duration_min,
-            price: svc.price,
-            status: "PENDING",
-            language: lang,
-            notes: notes || null,
-            stamped: false,
+            member_no: state.nextMemberNo++,
+            full_name: fullName,
+            phone: cleanPhone,
+            language: langArg,
+            completed_visits: 0,
+            rewards_redeemed: 0,
             created_at: new Date().toISOString(),
-            updated_at: new Date().toISOString(),
+            last_visit: null,
           };
-          store.appointments.push(appt);
+          state.customers.push(cust);
+        } else {
+          cust.full_name = fullName;
+          cust.language = langArg;
+        }
 
-          const productIds = Array.isArray(args["_product_ids"])
-            ? (args["_product_ids"] as string[])
-            : [];
-          let productsTotal = 0;
-          for (const pid of productIds) {
-            const prod = store.products.find((p) => p.id === pid && p.active);
-            if (prod) {
-              store.appointment_products.push({
-                appointment_id: appt.id,
-                product_id: prod.id,
-                price: prod.price,
-              });
-              productsTotal += Number(prod.price);
-            }
+        const appt: AppointmentRow = {
+          id: makeUuid(),
+          code: makeCode(),
+          customer_id: cust.id,
+          service_id: svc.id,
+          starts_at: stDate.toISOString(),
+          ends_at: new Date(enMs).toISOString(),
+          duration_min: svc.duration_min,
+          price: Number(svc.price),
+          status: "PENDING",
+          language: langArg,
+          notes: notes || null,
+          stamped: false,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        };
+        state.appointments.push(appt);
+
+        let productsTotal = 0;
+        for (const pid of productIds) {
+          const prod = state.products.find((p) => p.id === pid && p.active);
+          if (prod) {
+            state.appointment_products.push({
+              appointment_id: appt.id,
+              product_id: prod.id,
+              price: Number(prod.price),
+            });
+            productsTotal += Number(prod.price);
           }
-
-          return {
-            data: {
-              code: appt.code,
-              member_no: cust.member_no,
-              starts_at: appt.starts_at,
-              ends_at: appt.ends_at,
-              duration_min: appt.duration_min,
-              service_price: svc.price,
-              products_total: productsTotal,
-            },
-            error: null,
-          };
         }
 
-        if (fn === "get_vip_card") {
-          const phone = cleanPhone(String(args["_phone"] ?? ""));
-          const memberNo = Number(args["_member_no"]);
-          const cust = store.customers.find((c) => c.phone === phone && c.member_no === memberNo);
-          if (!cust) return { data: null, error: null };
-          const th = store.settings.vip_threshold;
-          const stamps = cust.completed_visits - cust.rewards_redeemed * th;
-          return {
-            data: {
-              full_name: cust.full_name,
-              member_no: cust.member_no,
-              completed_visits: cust.completed_visits,
-              threshold: th,
-              stamps,
-              reward_available: stamps >= th,
-              rewards_redeemed: cust.rewards_redeemed,
-            },
-            error: null,
-          };
-        }
-
-        if (fn === "is_admin") {
-          return { data: store.session !== null, error: null };
-        }
-
-        if (fn === "admin_set_status") {
-          if (!store.session) return { data: null, error: { message: "FORBIDDEN" } };
-          const apptId = String(args["_appointment_id"] ?? "");
-          const status = String(args["_status"] ?? "") as ApptStatus;
-          const appt = store.appointments.find((a) => a.id === apptId);
-          if (!appt) return { data: null, error: { message: "NOT_FOUND" } };
-          if (appt.stamped && status !== "COMPLETED") {
-            return { data: null, error: { message: "ALREADY_COMPLETED" } };
-          }
-          appt.status = status;
-          appt.updated_at = new Date().toISOString();
-          if (status === "COMPLETED" && !appt.stamped) {
-            appt.stamped = true;
-            const cust = store.customers.find((c) => c.id === appt.customer_id);
-            if (cust) {
-              cust.completed_visits += 1;
-              cust.last_visit = new Date().toISOString();
-              const th = store.settings.vip_threshold;
-              return {
-                data: {
-                  completed_visits: cust.completed_visits,
-                  reward_available: cust.completed_visits - cust.rewards_redeemed * th >= th,
-                },
-                error: null,
-              };
-            }
-          }
-          return { data: { status }, error: null };
-        }
-
-        if (fn === "admin_redeem_reward") {
-          if (!store.session) return { data: null, error: { message: "FORBIDDEN" } };
-          const custId = String(args["_customer_id"] ?? "");
-          const cust = store.customers.find((c) => c.id === custId);
-          if (!cust) return { data: null, error: { message: "NOT_FOUND" } };
-          const th = store.settings.vip_threshold;
-          if (cust.completed_visits - cust.rewards_redeemed * th < th) {
-            return { data: null, error: { message: "NO_REWARD" } };
-          }
-          cust.rewards_redeemed += 1;
-          return { data: null, error: null };
-        }
-
-        if (fn === "admin_block_time") {
-          if (!store.session) return { data: null, error: { message: "FORBIDDEN" } };
-          const day = String(args["_day"] ?? "");
-          const from = String(args["_from"] ?? "");
-          const to = String(args["_to"] ?? "");
-          const reason = typeof args["_reason"] === "string" ? args["_reason"] : null;
-          const block: BlockedTimeRow = {
-            id: makeUuid(),
-            starts_at: israelLocalToDate(day, from).toISOString(),
-            ends_at: israelLocalToDate(day, to).toISOString(),
-            reason,
-            created_at: new Date().toISOString(),
-          };
-          store.blocked_times.push(block);
-          return { data: block.id, error: null };
-        }
-
-        return { data: null, error: { message: `Unknown RPC: ${fn}` } };
-      } catch (err) {
+        saveState(state);
         return {
-          data: null,
-          error: { message: err instanceof Error ? err.message : String(err) },
+          data: {
+            code: appt.code,
+            member_no: cust.member_no,
+            starts_at: appt.starts_at,
+            ends_at: appt.ends_at,
+            duration_min: appt.duration_min,
+            service_price: Number(svc.price),
+            products_total: productsTotal,
+          },
+          error: null,
         };
       }
+
+      if (fn === "get_vip_card") {
+        const cleanPhone = String(args["_phone"] ?? "")
+          .replace(/[^0-9+]/g, "")
+          .replace(/^\+972/, "0");
+        const memberNo = Number(args["_member_no"]);
+        const cust = state.customers.find(
+          (c) => c.phone === cleanPhone && c.member_no === memberNo,
+        );
+        if (!cust) return { data: null, error: null };
+        const threshold = 10;
+        const stamps = cust.completed_visits - cust.rewards_redeemed * threshold;
+        return {
+          data: {
+            full_name: cust.full_name,
+            member_no: cust.member_no,
+            completed_visits: cust.completed_visits,
+            threshold,
+            stamps,
+            reward_available: stamps >= threshold,
+            rewards_redeemed: cust.rewards_redeemed,
+          },
+          error: null,
+        };
+      }
+
+      if (fn === "is_admin") {
+        const user = state.users.find((u) => u.id === state.currentUserId);
+        return { data: Boolean(user?.isAdmin), error: null };
+      }
+
+      if (fn === "admin_set_status") {
+        const user = state.users.find((u) => u.id === state.currentUserId);
+        if (!user?.isAdmin) return { data: null, error: { message: "FORBIDDEN" } };
+        const apptId = String(args["_appointment_id"] ?? "");
+        const status = String(args["_status"] ?? "") as ApptStatus;
+        const appt = state.appointments.find((a) => a.id === apptId);
+        if (!appt) return { data: null, error: { message: "NOT_FOUND" } };
+        if (appt.stamped && status !== "COMPLETED") {
+          return { data: null, error: { message: "ALREADY_COMPLETED" } };
+        }
+        appt.status = status;
+        appt.updated_at = new Date().toISOString();
+        if (status === "COMPLETED" && !appt.stamped) {
+          appt.stamped = true;
+          const cust = state.customers.find((c) => c.id === appt.customer_id);
+          if (cust) {
+            cust.completed_visits += 1;
+            cust.last_visit = new Date().toISOString();
+            saveState(state);
+            return {
+              data: {
+                completed_visits: cust.completed_visits,
+                reward_available: cust.completed_visits - cust.rewards_redeemed * 10 >= 10,
+              },
+              error: null,
+            };
+          }
+        }
+        saveState(state);
+        return { data: { status }, error: null };
+      }
+
+      if (fn === "admin_redeem_reward") {
+        const user = state.users.find((u) => u.id === state.currentUserId);
+        if (!user?.isAdmin) return { data: null, error: { message: "FORBIDDEN" } };
+        const custId = String(args["_customer_id"] ?? "");
+        const cust = state.customers.find((c) => c.id === custId);
+        if (!cust || cust.completed_visits - cust.rewards_redeemed * 10 < 10) {
+          return { data: null, error: { message: "NO_REWARD" } };
+        }
+        cust.rewards_redeemed += 1;
+        saveState(state);
+        return { data: null, error: null };
+      }
+
+      if (fn === "admin_block_time") {
+        const user = state.users.find((u) => u.id === state.currentUserId);
+        if (!user?.isAdmin) return { data: null, error: { message: "FORBIDDEN" } };
+        const day = String(args["_day"] ?? "");
+        const from = String(args["_from"] ?? "");
+        const to = String(args["_to"] ?? "");
+        const reason = args["_reason"] ? String(args["_reason"]) : null;
+        const id = makeUuid();
+        state.blocked_times.push({
+          id,
+          starts_at: israelLocalToDate(day, from).toISOString(),
+          ends_at: israelLocalToDate(day, to).toISOString(),
+          reason,
+          created_at: new Date().toISOString(),
+        });
+        saveState(state);
+        return { data: id, error: null };
+      }
+
+      return { data: null, error: null };
     },
 
     auth: {
       async getSession() {
-        return { data: { session: store.session }, error: null };
+        const state = loadState();
+        const user = state.users.find((u) => u.id === state.currentUserId);
+        return { data: { session: user ? makeSession(user) : null }, error: null };
       },
-      onAuthStateChange(cb: (event: string, session: Session | null) => void) {
-        store.authListeners.add(cb);
+
+      onAuthStateChange(cb: AuthListener) {
+        authListeners.add(cb);
         return {
           data: {
             subscription: {
               unsubscribe: () => {
-                store.authListeners.delete(cb);
+                authListeners.delete(cb);
               },
             },
           },
         };
       },
-      async signInWithPassword({ email }: { email: string; password: string }) {
-        const session = makeMockSession(email);
-        store.session = session;
-        notifyAuth("SIGNED_IN", session);
-        return { data: { session, user: session.user }, error: null };
+
+      async signInWithPassword({ email, password }: { email: string; password: string }) {
+        const state = loadState();
+        const cleanEmail = email.trim().toLowerCase();
+        const existing = state.users.find((u) => u.email === cleanEmail);
+        if (!existing || existing.password !== password) {
+          return {
+            data: { user: null, session: null },
+            error: { message: "Invalid login credentials" },
+          };
+        }
+        state.currentUserId = existing.id;
+        saveState(state);
+        const session = makeSession(existing);
+        emitAuth("SIGNED_IN", session);
+        return { data: { user: session.user, session }, error: null };
       },
-      async signUp({ email }: { email: string; password: string }) {
-        const session = makeMockSession(email);
-        store.session = session;
-        notifyAuth("SIGNED_IN", session);
-        return { data: { session, user: session.user }, error: null };
+
+      async signUp({ email, password }: { email: string; password: string }) {
+        if (password.length < 8) {
+          return { data: { user: null, session: null }, error: { message: "Password too weak" } };
+        }
+        const state = loadState();
+        const cleanEmail = email.trim().toLowerCase();
+        if (state.users.some((u) => u.email === cleanEmail)) {
+          return {
+            data: { user: null, session: null },
+            error: { message: "User already registered" },
+          };
+        }
+        const isFirst = !state.users.some((u) => u.isAdmin);
+        const rec: MockUserRecord = {
+          id: makeUuid(),
+          email: cleanEmail,
+          password,
+          isAdmin: isFirst,
+        };
+        state.users.push(rec);
+        state.currentUserId = rec.id;
+        saveState(state);
+        const session = makeSession(rec);
+        emitAuth("SIGNED_IN", session);
+        return { data: { user: session.user, session }, error: null };
       },
+
       async signOut() {
-        store.session = null;
-        notifyAuth("SIGNED_OUT", null);
+        const state = loadState();
+        state.currentUserId = null;
+        saveState(state);
+        emitAuth("SIGNED_OUT", null);
         return { error: null };
       },
     },
   };
+
+  return client as unknown as SupabaseClient<Database>;
 }
