@@ -26,12 +26,12 @@ export const Route = createFileRoute("/admin")({
 });
 
 const L = {
-  ar: { login: "دخول الإدارة", email: "البريد الإلكتروني", password: "كلمة السر", signIn: "دخول", signUp: "إنشاء حساب المدير (أول حساب فقط)", notAdmin: "هذا الحساب ليس مدير.", checkEmail: "تم إنشاء الحساب. أكّد بريدك ثم ادخل.",
+  ar: { login: "دخول الإدارة", email: "البريد الإلكتروني", password: "كلمة السر", signIn: "دخول", signUp: "إنشاء حساب المدير (أول حساب فقط)", notAdmin: "هذا الحساب ليس مدير.", checkEmail: "تم إنشاء الحساب. أكّد بريدك ثم ادخل.", badLogin: "البريد أو كلمة السر غير صحيحة، أو أن الحساب لم يُنشأ/يُؤكَّد بعد.", weakPw: "كلمة السر ضعيفة. اختر 8 أحرف على الأقل، أحرف وأرقام.",
     dashboard: "لوحة التحكم", days: "أيام وساعات العمل", appts: "الدور", customers: "الزبائن و VIP", blocks: "حجب ساعات", catalog: "خدمات ومنتجات", logout: "خروج",
     today: "دور اليوم", pending: "بانتظار التأكيد", completed: "حلاقات مكتملة", vipReady: "هدايا VIP مفتوحة", openDay: "فتح يوم", from: "من", to: "إلى", save: "حفظ", remove: "حذف", date: "التاريخ", reason: "السبب", block: "حجب",
     redeem: "تسليم الهدية", search: "بحث بالاسم أو الهاتف", price: "السعر", active: "فعّال", add: "إضافة", nameAr: "الاسم بالعربي", nameHe: "الاسم بالعبري", duration: "المدة (مضاعفات 20)", category: "الفئة", products: "منتجات", none: "لا يوجد",
     PENDING: "بانتظار", CONFIRMED: "مؤكد", ARRIVED: "وصل", COMPLETED: "تمت الحلاقة", CANCELLED: "ملغي", NO_SHOW: "لم يحضر", rules: "قواعد ثابتة: ساعات مخصصة · بدون يوم عطلة · 20 دقيقة · VIP بعد 10 زيارات" },
-  he: { login: "כניסת ניהול", email: "אימייל", password: "סיסמה", signIn: "כניסה", signUp: "יצירת חשבון מנהל (החשבון הראשון בלבד)", notAdmin: "החשבון הזה אינו מנהל.", checkEmail: "החשבון נוצר. אשר את האימייל ואז היכנס.",
+  he: { login: "כניסת ניהול", email: "אימייל", password: "סיסמה", signIn: "כניסה", signUp: "יצירת חשבון מנהל (החשבון הראשון בלבד)", notAdmin: "החשבון הזה אינו מנהל.", checkEmail: "החשבון נוצר. אשר את האימייל ואז היכנס.", badLogin: "אימייל או סיסמה שגויים, או שהחשבון עוד לא נוצר/אושר.", weakPw: "הסיסמה חלשה. בחר לפחות 8 תווים, אותיות ומספרים.",
     dashboard: "לוח בקרה", days: "ימים ושעות פעילות", appts: "תורים", customers: "לקוחות ו-VIP", blocks: "חסימת שעות", catalog: "שירותים ומוצרים", logout: "התנתקות",
     today: "תורים היום", pending: "ממתינים לאישור", completed: "תספורות שהושלמו", vipReady: "הטבות VIP פתוחות", openDay: "פתיחת יום", from: "מ-", to: "עד", save: "שמירה", remove: "מחיקה", date: "תאריך", reason: "סיבה", block: "חסום",
     redeem: "מימוש הטבה", search: "חיפוש לפי שם או טלפון", price: "מחיר", active: "פעיל", add: "הוספה", nameAr: "שם בערבית", nameHe: "שם בעברית", duration: "משך (כפולות של 20)", category: "קטגוריה", products: "מוצרים", none: "אין",
@@ -71,13 +71,14 @@ function Admin() {
 function Login() {
   const l = useL();
   const [email, setEmail] = useState(""); const [password, setPassword] = useState(""); const [busy, setBusy] = useState(false);
-  const go = async (mode: "in" | "up") => {
+  const go = async (mode: "in" | "up", form?: HTMLFormElement | null) => {
+    if (form && !form.reportValidity()) return;
     setBusy(true);
     const r = mode === "in"
       ? await supabase.auth.signInWithPassword({ email, password })
       : await supabase.auth.signUp({ email, password, options: { emailRedirectTo: `${window.location.origin}/admin` } });
     setBusy(false);
-    if (r.error) toast.error(r.error.message); else if (mode === "up" && !r.data.session) toast.success(l("checkEmail"));
+    if (r.error) toast.error(r.error.message.includes("Invalid login") ? l("badLogin") : r.error.message.includes("weak") || r.error.message.includes("Password") ? l("weakPw") : r.error.message); else if (mode === "up" && !r.data.session) toast.success(l("checkEmail"));
   };
   return (
     <form className="mx-auto grid max-w-sm gap-3 px-4 py-16" onSubmit={(e) => { e.preventDefault(); go("in"); }}>
@@ -85,7 +86,7 @@ function Login() {
       <label className="grid gap-1 text-sm">{l("email")}<input type="email" required dir="ltr" value={email} onChange={(e) => setEmail(e.target.value)} className={input} /></label>
       <label className="grid gap-1 text-sm">{l("password")}<input type="password" required minLength={8} dir="ltr" value={password} onChange={(e) => setPassword(e.target.value)} className={input} /></label>
       <button disabled={busy} className={btn}>{l("signIn")}</button>
-      <button type="button" disabled={busy} onClick={() => go("up")} className="text-sm text-muted-foreground underline">{l("signUp")}</button>
+      <button type="button" disabled={busy} onClick={(e) => go("up", e.currentTarget.form)} className="text-sm text-muted-foreground underline">{l("signUp")}</button>
     </form>
   );
 }
