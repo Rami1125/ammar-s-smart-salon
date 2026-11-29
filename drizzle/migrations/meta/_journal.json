@@ -1,0 +1,27 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1795918612858,
+      "tag": "0000_barbershop_v2_core",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1795918663961,
+      "tag": "0001_product_images",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1795918914093,
+      "tag": "0002_admin_allows_service_role",
+      "breakpoints": true
+    }
+  ]
+}
