@@ -555,8 +555,10 @@ export function createSheetsSupabaseClient() {
               res.error === "WEAK_PASSWORD"
                 ? "Password should be at least 8 characters"
                 : res.error === "ADMIN_ALREADY_EXISTS"
-                  ? "Admin account already exists. Please sign in."
-                  : res.error || "Sign up failed";
+                  ? "כבר קיים חשבון מנהל בגיליון — יש להתחבר עם האימייל והסיסמה / يوجد حساب مدير بالفعل، يرجى تسجيل الدخول"
+                  : res.error === "EMAIL_EXISTS"
+                    ? "האימייל הזה כבר רשום כמנהל / هذا البريد مسجل بالفعل"
+                    : res.error || "Sign up failed";
             return { data: { session: null, user: null }, error: { message: msg } };
           }
           writeStoredSession(res.data);

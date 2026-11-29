@@ -34,10 +34,11 @@ function createSupabaseFetch(supabaseKey: string): typeof fetch {
 }
 
 function createSupabaseAdminClient() {
+  const USE_SUPABASE = process.env["USE_SUPABASE"] === "true";
   const SUPABASE_URL = process.env["SUPABASE_URL"];
   const SUPABASE_SERVICE_ROLE_KEY = process.env["SUPABASE_SERVICE_ROLE_KEY"];
 
-  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
+  if (!USE_SUPABASE || !SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
     return createSheetsSupabaseClient() as unknown as ReturnType<typeof createClient<Database>>;
   }
 

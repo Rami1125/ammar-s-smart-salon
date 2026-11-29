@@ -56,13 +56,13 @@ function createSupabaseFetch(supabaseUrl: string, supabaseKey: string): typeof f
 }
 
 function createSupabaseClient() {
-  // Use import.meta.env for client-side (Vite build-time replacement)
-  // Fall back to process.env for SSR (server-side rendering)
+  const USE_SUPABASE =
+    (import.meta.env["VITE_USE_SUPABASE"] || process.env["USE_SUPABASE"]) === "true";
   const SUPABASE_URL = import.meta.env["VITE_SUPABASE_URL"] || process.env["SUPABASE_URL"];
   const SUPABASE_PUBLISHABLE_KEY =
     import.meta.env["VITE_SUPABASE_PUBLISHABLE_KEY"] || process.env["SUPABASE_PUBLISHABLE_KEY"];
 
-  if (!SUPABASE_URL || !SUPABASE_PUBLISHABLE_KEY) {
+  if (!USE_SUPABASE || !SUPABASE_URL || !SUPABASE_PUBLISHABLE_KEY) {
     return createSheetsSupabaseClient() as unknown as ReturnType<typeof createClient<Database>>;
   }
 
