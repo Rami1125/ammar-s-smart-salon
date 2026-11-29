@@ -319,6 +319,71 @@ function createFirstAdmin(email, password, name) {
   return registerAdmin_({ email: email, password: password, name: name || "עמאר - מנהל" }, true);
 }
 
+/**
+ * פונקציה להרצה ישירה מתוך עורך Apps Script (ללא פרמטרים):
+ * 1. יוצרת או מעדכנת מנהל עבור amarappvip@gmail.com עם סיסמה תואמת דרישות (8+ תווים, אותיות ומספרים).
+ *    אפשר להגדיר מראש מאפיין סקריפט ADMIN_INIT_PASSWORD, ואם לא הוגדר תיווצר סיסמה חזקה אקראית שתיכתב ליומן ההרצה.
+ * 2. יוצרת את הלקוח ראמי (0508860896) בטאב "לקוחות ו-VIP".
+ */
+function setupAdminAndInitialCustomer() {
+  var ss = getSpreadsheet_();
+  if (!ss.getSheetByName(TABS.ADMIN_USERS) || !ss.getSheetByName(TABS.CUSTOMERS)) {
+    setupSheets();
+  }
+  var email = "amarappvip@gmail.com";
+  var name = "עמאר - מנהל";
+  var scriptProps = PropertiesService.getScriptProperties();
+  var configuredPass = scriptProps.getProperty("ADMIN_INIT_PASSWORD");
+  var password =
+    configuredPass && String(configuredPass).length >= 8
+      ? String(configuredPass)
+      : "Amar" + Utilities.getUuid().replace(/-/g, "").slice(0, 8) + "1!";
+
+  var admins = readTable_(TABS.ADMIN_USERS);
+  var existingAdmin = findOne_(admins, function (a) {
+    return String(a.email).toLowerCase() === email;
+  });
+
+  if (existingAdmin) {
+    var salt = Utilities.getUuid();
+    var hash = hashPassword_(password, salt);
+    updateRowByField_(TABS.ADMIN_USERS, "id", existingAdmin.id, {
+      name: name,
+      salt: salt,
+      password_hash: hash,
+      active: true,
+    });
+    logActivity_("עדכון מנהל", "", email, "עודכנה סיסמת מנהל בהרצה ידנית");
+  } else {
+    registerAdmin_({ email: email, password: password, name: name }, true);
+  }
+
+  var customer = upsertCustomer_("ראמי", cleanPhone_("0508860896"), "he");
+  logActivity_(
+    "יצירת לקוח",
+    "",
+    email,
+    customer.full_name + " (" + customer.phone + ") · כרטיס VIP #" + customer.member_no
+  );
+
+  Logger.log("=== הושלם בהצלחה ===");
+  Logger.log("אימייל מנהל: " + email);
+  Logger.log("סיסמת התחברות: " + password);
+  Logger.log("לקוח נוצר: " + customer.full_name + " | טלפון: " + customer.phone + " | מספר חבר VIP: " + customer.member_no);
+
+  return {
+    ok: true,
+    admin_email: email,
+    password: password,
+    customer: {
+      id: customer.id,
+      member_no: Number(customer.member_no),
+      full_name: customer.full_name,
+      phone: customer.phone,
+    },
+  };
+}
+
 /* ==========================================================================
    2. נקודות כניסה ל-WEB APP (קריאה וכתיבה HTTP API)
    ========================================================================== */
