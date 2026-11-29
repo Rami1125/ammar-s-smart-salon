@@ -585,3 +585,90 @@ export function createSheetsSupabaseClient() {
     },
   };
 }
+
+export type CustomerProfile = {
+  id: string;
+  member_no: number;
+  full_name: string;
+  phone: string;
+  language: "ar" | "he";
+  completed_visits: number;
+  rewards_redeemed: number;
+  threshold: number;
+  stamps: number;
+  reward_available: boolean;
+  device_id?: string;
+  onesignal_id?: string;
+};
+
+export type CustomerAppointment = {
+  id: string;
+  code: string;
+  service_id: string;
+  service_name_he: string;
+  service_name_ar: string;
+  day: string;
+  time: string;
+  starts_at: string;
+  ends_at: string;
+  duration_min: number;
+  price: number;
+  products: Array<{ id: string; name_ar: string; name_he: string; price: number }>;
+  products_total: number;
+  status: string;
+  notes: string;
+  stamped: boolean;
+};
+
+export type CustomerLoginResponse = {
+  customer: CustomerProfile;
+  appointments: CustomerAppointment[];
+};
+
+export type RescheduleResult = {
+  id: string;
+  code: string;
+  starts_at: string;
+  ends_at: string;
+  day: string;
+  time: string;
+  old_day: string;
+  old_time: string;
+};
+
+export async function customerLoginByPhoneApi(params: {
+  phone: string;
+  full_name?: string;
+  language: "ar" | "he";
+  device_id?: string;
+  onesignal_id?: string;
+  device_platform?: string;
+}): Promise<CustomerLoginResponse> {
+  const res = await gasPost<CustomerLoginResponse>("customerLoginByPhone", params);
+  if (!res.ok || !res.data) {
+    throw new Error(res.error || "LOGIN_FAILED");
+  }
+  return res.data;
+}
+
+export async function getCustomerAppointmentsApi(phone: string): Promise<CustomerAppointment[]> {
+  const res = await gasGet<CustomerAppointment[]>("getCustomerAppointments", { phone });
+  if (!res.ok) {
+    throw new Error(res.error || "LOAD_FAILED");
+  }
+  return res.data ?? [];
+}
+
+export async function rescheduleAppointmentApi(params: {
+  appointment_id: string;
+  phone: string;
+  day: string;
+  time: string;
+  notes?: string;
+}): Promise<RescheduleResult> {
+  const res = await gasPost<RescheduleResult>("rescheduleAppointment", params);
+  if (!res.ok || !res.data) {
+    throw new Error(res.error || "RESCHEDULE_FAILED");
+  }
+  return res.data;
+}

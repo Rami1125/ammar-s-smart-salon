@@ -82,6 +82,9 @@ COLUMNS[TABS.CUSTOMERS] = [
   { key: "rewards_redeemed", label: "הטבות שמומשו" },
   { key: "created_at", label: "תאריך הצטרפות" },
   { key: "last_visit", label: "ביקור אחרון" },
+  { key: "device_id", label: "מזהה מכשיר" },
+  { key: "onesignal_id", label: "מזהה OneSignal" },
+  { key: "device_platform", label: "סוג מכשיר" },
 ];
 COLUMNS[TABS.APPOINTMENTS] = [
   { key: "id", label: "מזהה" },
@@ -455,9 +458,15 @@ function dispatchAction_(action, payload, token) {
     case "getVipCard":
       return getVipCard_(payload.phone || payload._phone, payload.member_no || payload._member_no);
 
-    // הזמנת תור אונליין (כולל נעילה נגד הזמנה כפולה וכתיבה ליומן גוגל)
+    // הזמנת תור, התחברות לקוח לפי טלפון ושינוי מועד תור
     case "bookAppointment":
       return bookAppointment_(payload);
+    case "customerLoginByPhone":
+      return customerLoginByPhone_(payload);
+    case "getCustomerAppointments":
+      return getCustomerAppointments_(payload.phone || payload._phone);
+    case "rescheduleAppointment":
+      return rescheduleAppointment_(payload);
 
     // התחברות והרשמת מנהל
     case "adminRegisterFirst":
@@ -771,6 +780,246 @@ function getVipCard_(phone, memberNo) {
     reward_available: stamps >= th,
     rewards_redeemed: redeemed,
   };
+}
+
+function customerLoginByPhone_(payload) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    var cleaned = cleanPhone_(String(payload.phone || payload._phone || ""));
+    if (!/^05\d{8}$/.test(cleaned)) throw new Error("INVALID_PHONE");
+
+    var fullName = String(payload.full_name || payload._full_name || "").trim();
+    var language = payload.language === "he" || payload._language === "he" ? "he" : "ar";
+    var deviceId = String(payload.device_id || "").trim();
+    var onesignalId = String(payload.onesignal_id || "").trim();
+    var devicePlatform = String(payload.device_platform || "").trim();
+
+    var customers = readTable_(TABS.CUSTOMERS);
+    var existing = findOne_(customers, function (c) {
+      return cleanPhone_(String(c.phone)) === cleaned;
+    });
+
+    var customer;
+    if (existing) {
+      var patch = { language: language };
+      if (fullName.length >= 2 && fullName.length <= 80) patch.full_name = fullName;
+      if (deviceId) patch.device_id = deviceId;
+      if (onesignalId) patch.onesignal_id = onesignalId;
+      if (devicePlatform) patch.device_platform = devicePlatform;
+      updateRowByField_(TABS.CUSTOMERS, "id", existing.id, patch);
+      customer = Object.assign({}, existing, patch);
+      logActivity_(
+        "התחברות לקוח ושיוך מכשיר",
+        "",
+        cleaned,
+        customer.full_name + (devicePlatform ? " · " + devicePlatform : "")
+      );
+    } else {
+      if (fullName.length < 2 || fullName.length > 80) {
+        throw new Error("CUSTOMER_NEEDS_NAME");
+      }
+      customer = upsertCustomer_(fullName, cleaned, language, {
+        device_id: deviceId,
+        onesignal_id: onesignalId,
+        device_platform: devicePlatform,
+      });
+      logActivity_(
+        "הצטרפות לקוח והתקנת אפליקציה",
+        "",
+        cleaned,
+        customer.full_name + " · כרטיס VIP #" + customer.member_no
+      );
+    }
+
+    var th = BUSINESS_RULES.vip_threshold;
+    var completed = Number(customer.completed_visits || 0);
+    var redeemed = Number(customer.rewards_redeemed || 0);
+    var stamps = Math.max(0, completed - redeemed * th);
+
+    return {
+      customer: {
+        id: customer.id,
+        member_no: Number(customer.member_no),
+        full_name: customer.full_name,
+        phone: customer.phone,
+        language: customer.language || language,
+        completed_visits: completed,
+        rewards_redeemed: redeemed,
+        threshold: th,
+        stamps: Math.min(stamps, th),
+        reward_available: stamps >= th,
+        device_id: customer.device_id || deviceId,
+        onesignal_id: customer.onesignal_id || onesignalId,
+      },
+      appointments: getCustomerAppointments_(cleaned),
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function getCustomerAppointments_(phone) {
+  var cleaned = cleanPhone_(String(phone || ""));
+  if (!/^05\d{8}$/.test(cleaned)) return [];
+
+  var services = indexBy_(readTable_(TABS.SERVICES), "id");
+  var customers = indexBy_(readTable_(TABS.CUSTOMERS), "id");
+  var nowMs = Date.now() - 30 * 60000;
+
+  return readTable_(TABS.APPOINTMENTS)
+    .filter(function (a) {
+      var cust = customers[a.customer_id];
+      var apptPhone = cleanPhone_(String(a.customer_phone || (cust ? cust.phone : "")));
+      var endMs = new Date(a.ends_at).getTime();
+      var activeStatus = a.status === "PENDING" || a.status === "CONFIRMED" || a.status === "ARRIVED";
+      return apptPhone === cleaned && activeStatus && endMs >= nowMs;
+    })
+    .sort(byFieldAsc_("starts_at"))
+    .map(function (a) {
+      var svc = services[a.service_id] || null;
+      var prods = [];
+      try {
+        prods = JSON.parse(a.products_json || "[]");
+      } catch (e) {}
+      var dt = new Date(a.starts_at);
+      return {
+        id: a.id,
+        code: a.code,
+        service_id: a.service_id,
+        service_name_he: (svc && svc.name_he) || a.service_name_he || "תספורת",
+        service_name_ar: (svc && svc.name_ar) || a.service_name_he || "حلاقة",
+        day: formatDateIsrael_(dt),
+        time: formatTimeIsrael_(dt),
+        starts_at: a.starts_at,
+        ends_at: a.ends_at,
+        duration_min: Number(a.duration_min || BUSINESS_RULES.default_duration_min),
+        price: Number(a.price || 0),
+        products: prods,
+        products_total: Number(a.products_total || 0),
+        status: a.status,
+        notes: a.notes || "",
+        stamped: toBool_(a.stamped),
+      };
+    });
+}
+
+function rescheduleAppointment_(payload) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    var apptId = String(payload.appointment_id || payload._appointment_id || "");
+    var rawPhone = String(payload.phone || payload._phone || "");
+    var cleanedPhone = cleanPhone_(rawPhone);
+    var day = String(payload.day || payload._day || "");
+    var time = String(payload.time || payload._time || "");
+    var hasNotes = payload.notes !== undefined;
+    var notes = hasNotes ? String(payload.notes || "").trim() : undefined;
+
+    if (!apptId) throw new Error("NOT_FOUND");
+    if (!/^05\d{8}$/.test(cleanedPhone)) throw new Error("INVALID_PHONE");
+    if (!/^[0-2]\d:[0-5]\d$/.test(time)) throw new Error("INVALID_TIME");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) throw new Error("DAY_CLOSED");
+    if (notes !== undefined && notes.length > 300) throw new Error("INVALID_NOTES");
+
+    var appt = findOne_(readTable_(TABS.APPOINTMENTS), function (a) {
+      return String(a.id) === apptId;
+    });
+    if (!appt) throw new Error("NOT_FOUND");
+    if (toBool_(appt.stamped) || appt.status === "COMPLETED" || appt.status === "CANCELLED" || appt.status === "NO_SHOW") {
+      throw new Error("CANNOT_RESCHEDULE");
+    }
+
+    var customer = findOne_(readTable_(TABS.CUSTOMERS), function (c) {
+      return String(c.id) === String(appt.customer_id);
+    });
+    var ownerPhone = cleanPhone_(String(appt.customer_phone || (customer ? customer.phone : "")));
+    if (ownerPhone !== cleanedPhone) {
+      throw new Error("FORBIDDEN");
+    }
+
+    var svc = findOne_(readTable_(TABS.SERVICES), function (s) {
+      return String(s.id) === String(appt.service_id);
+    });
+    var dur = Number(appt.duration_min || (svc ? svc.duration_min : BUSINESS_RULES.default_duration_min));
+
+    var wd = findOne_(readTable_(TABS.WORKING_DAYS), function (d) {
+      return String(d.day) === day;
+    });
+    if (!wd) throw new Error("DAY_CLOSED");
+
+    var openDate = israelLocalToDate_(day, String(wd.open_time));
+    var closeDate = israelLocalToDate_(day, String(wd.close_time));
+    var startDate = israelLocalToDate_(day, time);
+    var endDate = new Date(startDate.getTime() + dur * 60000);
+
+    if (startDate.getTime() < openDate.getTime() || endDate.getTime() > closeDate.getTime()) {
+      throw new Error("OUTSIDE_HOURS");
+    }
+    var diffMins = Math.round((startDate.getTime() - openDate.getTime()) / 60000);
+    if (diffMins % BUSINESS_RULES.default_duration_min !== 0) {
+      throw new Error("INVALID_TIME");
+    }
+    if (startDate.getTime() <= Date.now()) {
+      throw new Error("PAST_TIME");
+    }
+
+    var blocks = readTable_(TABS.BLOCKED_TIMES);
+    if (hasRangeOverlap_(blocks, startDate.getTime(), endDate.getTime())) {
+      throw new Error("SLOT_BLOCKED");
+    }
+
+    var otherAppts = readTable_(TABS.APPOINTMENTS).filter(function (a) {
+      return String(a.id) !== apptId && a.status !== "CANCELLED" && a.status !== "NO_SHOW";
+    });
+    if (hasRangeOverlap_(otherAppts, startDate.getTime(), endDate.getTime())) {
+      throw new Error("SLOT_TAKEN");
+    }
+
+    var oldStartDt = new Date(appt.starts_at);
+    var oldDay = formatDateIsrael_(oldStartDt);
+    var oldTime = formatTimeIsrael_(oldStartDt);
+
+    var patch = {
+      starts_at: startDate.toISOString(),
+      ends_at: endDate.toISOString(),
+      reminded_24h: false,
+      reminded_2h: false,
+      updated_at: new Date().toISOString(),
+    };
+    if (notes !== undefined) patch.notes = notes;
+
+    var updatedCalId = syncCalendarReschedule_(appt, startDate, endDate, customer, svc, notes);
+    if (updatedCalId && updatedCalId !== appt.calendar_event_id) {
+      patch.calendar_event_id = updatedCalId;
+    }
+
+    updateRowByField_(TABS.APPOINTMENTS, "id", apptId, patch);
+
+    var updatedAppt = Object.assign({}, appt, patch);
+    notifyMakeReschedule_(updatedAppt, customer, svc, oldDay, oldTime, day, time);
+
+    logActivity_(
+      "שינוי מועד תור",
+      apptId,
+      cleanedPhone,
+      (customer ? customer.full_name : appt.customer_name) +
+        " · מ-" + oldDay + " " + oldTime + " ל-" + day + " " + time
+    );
+
+    return {
+      id: apptId,
+      code: appt.code,
+      starts_at: patch.starts_at,
+      ends_at: patch.ends_at,
+      day: day,
+      time: time,
+      old_day: oldDay,
+      old_time: oldTime,
+    };
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 /* ==========================================================================
@@ -1245,6 +1494,40 @@ function syncCalendarStatus_(appt, status, customer, service) {
   }
 }
 
+function syncCalendarReschedule_(appt, newStart, newEnd, customer, service, newNotes) {
+  try {
+    var cal = getSalonCalendar_();
+    var eventId = String(appt.calendar_event_id || "");
+    var svcName = service ? service.name_he : appt.service_name_he || "תספורת";
+    var custName = customer ? customer.full_name : appt.customer_name || "";
+    var title = "🔄 " + custName + " — " + svcName + " (#" + appt.code + ") [הוזז]";
+    if (eventId) {
+      var ev = cal.getEventById(eventId);
+      if (ev) {
+        ev.setTime(newStart, newEnd);
+        ev.setTitle(title);
+        if (newNotes !== undefined) {
+          ev.setDescription((ev.getDescription() || "") + "\nשינוי מועד הלקוח — הערה: " + newNotes);
+        }
+        return eventId;
+      }
+    }
+    var prods = [];
+    try {
+      prods = JSON.parse(appt.products_json || "[]");
+    } catch (e) {}
+    return createCalendarEvent_(
+      Object.assign({}, appt, { starts_at: newStart.toISOString(), ends_at: newEnd.toISOString() }),
+      customer || { full_name: custName, phone: appt.customer_phone || "", member_no: 0 },
+      service || { name_he: svcName },
+      prods
+    );
+  } catch (err) {
+    logActivity_("שגיאת עדכון יומן גוגל", appt.id, "מערכת", String(err));
+    return String(appt.calendar_event_id || "");
+  }
+}
+
 /* ==========================================================================
    7. עזרי גיליון, תרגום עמודות/סטטוסים ואבטחה
    ========================================================================== */
@@ -1389,18 +1672,25 @@ function deleteRowByField_(tabName, matchKey, matchVal) {
   return false;
 }
 
-function upsertCustomer_(fullName, cleanedPhone, language) {
+function upsertCustomer_(fullName, cleanedPhone, language, extra) {
   var customers = readTable_(TABS.CUSTOMERS);
   var existing = findOne_(customers, function (c) {
     return cleanPhone_(String(c.phone)) === cleanedPhone;
   });
+  var ex = extra || {};
   if (existing) {
-    updateRowByField_(TABS.CUSTOMERS, "id", existing.id, {
+    var patch = {
       full_name: fullName,
       language: language,
-    });
+    };
+    if (ex.device_id) patch.device_id = ex.device_id;
+    if (ex.onesignal_id) patch.onesignal_id = ex.onesignal_id;
+    if (ex.device_platform) patch.device_platform = ex.device_platform;
+    updateRowByField_(TABS.CUSTOMERS, "id", existing.id, patch);
     existing.full_name = fullName;
     existing.language = language;
+    if (ex.device_id) existing.device_id = ex.device_id;
+    if (ex.onesignal_id) existing.onesignal_id = ex.onesignal_id;
     return existing;
   }
 
@@ -1420,6 +1710,9 @@ function upsertCustomer_(fullName, cleanedPhone, language) {
     rewards_redeemed: 0,
     created_at: new Date().toISOString(),
     last_visit: "",
+    device_id: ex.device_id || "",
+    onesignal_id: ex.onesignal_id || "",
+    device_platform: ex.device_platform || "",
   };
   appendRow_(TABS.CUSTOMERS, newCust);
   return newCust;
@@ -1687,11 +1980,112 @@ function notifyMakeBooking_(appt, customer, service, selectedProducts) {
   try {
     var payload = buildWebhookPayload_(appt, customer, service, selectedProducts, "appointment_created", null);
     var res = sendMakeWebhook_("appointment_created", payload);
+    sendOneSignalPush_("תור חדש אצל עמאר ✂️", payload.message_barber, { role: "admin" });
     return res.messageId || "";
   } catch (err) {
     logActivity_("שגיאת Webhook (תור חדש)", appt.id, "מערכת", String(err));
     return "";
   }
+}
+
+function notifyMakeReschedule_(appt, customer, service, oldDay, oldTime, newDay, newTime) {
+  try {
+    var payload = buildWebhookPayload_(appt, customer, service, [], "appointment_rescheduled", null);
+    var custName = (customer && customer.full_name) || appt.customer_name || "";
+    var custPhone = cleanPhone_((customer && customer.phone) || appt.customer_phone || "");
+    var svcHe = (service && service.name_he) || appt.service_name_he || "תספורת";
+    var svcAr = (service && service.name_ar) || svcHe;
+
+    payload.old_day = oldDay;
+    payload.old_time = oldTime;
+    payload.message_barber =
+      "🔄 שינוי מועד תור! לקוח: " +
+      custName +
+      " (" +
+      custPhone +
+      ") הזיז את התור מ-" +
+      oldDay +
+      " " +
+      oldTime +
+      " ← ל-" +
+      newDay +
+      " " +
+      newTime +
+      " · " +
+      svcHe +
+      " (#" +
+      appt.code +
+      ")";
+    payload.message_he =
+      "🔄 התור שלך במספרת עמאר עודכן בהצלחה ל-" +
+      newDay +
+      " בשעה " +
+      newTime +
+      " (במקום " +
+      oldDay +
+      " " +
+      oldTime +
+      ") · קוד #" +
+      appt.code;
+    payload.message_ar =
+      "🔄 تم تعديل موعدك في صالون عمار بنجاح إلى " +
+      newDay +
+      " الساعة " +
+      newTime +
+      " (بدلاً من " +
+      oldDay +
+      " " +
+      oldTime +
+      ") · رقم الدور #" +
+      appt.code;
+    payload.message_customer =
+      (customer && customer.language) === "he" ? payload.message_he : payload.message_ar;
+
+    var res = sendMakeWebhook_("appointment_rescheduled", payload);
+    if (res.messageId) {
+      updateRowByField_(TABS.APPOINTMENTS, "id", appt.id, { webhook_message_id: res.messageId });
+    }
+    sendOneSignalPush_("שינוי מועד תור 🔄", payload.message_barber, { role: "admin" });
+    if (custPhone) {
+      sendOneSignalPush_("עודכן מועד התור שלך ✅", payload.message_customer, { externalId: custPhone });
+    }
+  } catch (err) {
+    logActivity_("שגיאת Webhook (שינוי מועד)", appt.id, "מערכת", String(err));
+  }
+}
+
+function sendOneSignalPush_(title, body, target) {
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var appId = props.getProperty("ONESIGNAL_APP_ID");
+    var restKey = props.getProperty("ONESIGNAL_REST_API_KEY");
+    if (!appId || !restKey) return;
+
+    var payload = {
+      app_id: appId,
+      headings: { en: title, he: title, ar: title },
+      contents: { en: body, he: body, ar: body },
+      ios_sound: "default",
+      android_sound: "default",
+    };
+
+    if (target && target.externalId) {
+      payload.include_aliases = { external_id: [String(target.externalId)] };
+      payload.target_channel = "push";
+    } else if (target && target.role === "admin") {
+      payload.filters = [{ field: "tag", key: "role", relation: "=", value: "admin" }];
+    } else {
+      payload.included_segments = ["Subscribed Users"];
+    }
+
+    UrlFetchApp.fetch("https://api.onesignal.com/notifications", {
+      method: "post",
+      contentType: "application/json; charset=utf-8",
+      headers: { Authorization: "Key " + restKey },
+      payload: JSON.stringify(payload),
+      muteHttpExceptions: true,
+    });
+  } catch (e) {}
 }
 
 function notifyMakeStatus_(appt, status, customer, service, vipInfo) {
@@ -1870,4 +2264,5 @@ function toE164Israel_(phone) {
   }
   return cleaned;
 }
+
 

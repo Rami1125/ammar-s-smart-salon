@@ -1,0 +1,35 @@
+{
+  "id": "/",
+  "name": "صالون عمار الجوهر | מספרת עמאר אלג'והר",
+  "short_name": "صالون عمار",
+  "description": "حجز دور حلاقة رجالي وأولاد ونادي VIP – הזמנת תור ומועדון VIP",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "dir": "rtl",
+  "lang": "ar",
+  "theme_color": "#22201d",
+  "background_color": "#faf7f2",
+  "categories": ["lifestyle", "beauty"],
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

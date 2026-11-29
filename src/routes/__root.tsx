@@ -1,20 +1,25 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
-  Outlet,
+  HeadContent,
   Link,
+  Outlet,
+  Scripts,
   createRootRouteWithContext,
   useRouter,
-  HeadContent,
-  Scripts,
   type ErrorComponentProps,
 } from "@tanstack/react-router";
 import { useEffect, type ReactNode } from "react";
 
 import appCss from "../styles.css?url";
 import { reportLovableError } from "../lib/lovable-error-reporting";
-import { I18nProvider } from "@/lib/i18n";
-import { Header, BottomNav, WhatsAppFab, Footer } from "@/components/AppChrome";
+import { BottomNav, Footer, Header, WhatsAppFab } from "@/components/AppChrome";
+import { OfflineIndicator } from "@/components/OfflineIndicator";
+import { OnboardingModal } from "@/components/OnboardingModal";
 import { Toaster } from "@/components/ui/sonner";
+import { CustomerSessionProvider } from "@/lib/customerSession";
+import { I18nProvider } from "@/lib/i18n";
+import { initOneSignal } from "@/lib/notifications";
+import { playRingtoneAlert } from "@/lib/sound";
 
 function NotFoundComponent() {
   return (
@@ -78,29 +83,42 @@ function ErrorComponent({ error, reset }: ErrorComponentProps) {
 
 export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()({
   head: () => ({
-    // Replace these placeholders with the app's name and description when first building the app.
-    // Each content route, / included, must still set its own head(). Never add og:image or
-    // twitter:image here: every page without its own would inherit the root's preview image.
     meta: [
       { charSet: "utf-8" },
-      { name: "viewport", content: "width=device-width, initial-scale=1" },
+      { name: "viewport", content: "width=device-width, initial-scale=1, viewport-fit=cover" },
       { title: "صالون عمار الجوهر | מספרת עמאר – طيبة" },
-      { name: "description", content: "حجز دور وحلاقة رجالي وأولاد في الطيبة – הזמנת תור במספרת עמאר, טייבה" },
-      { name: "author", content: "Lovable" },
+      {
+        name: "description",
+        content: "حجز دور وحلاقة رجالي وأولاد في الطيبة – הזמנת תור במספרת עמאר, טייבה",
+      },
+      { name: "theme-color", content: "#22201d" },
+      { name: "mobile-web-app-capable", content: "yes" },
+      { name: "apple-mobile-web-app-capable", content: "yes" },
+      { name: "apple-mobile-web-app-status-bar-style", content: "black-translucent" },
+      { name: "apple-mobile-web-app-title", content: "صالون عمار" },
+      { name: "author", content: "Ammar Aljawhar Barbershop" },
       { property: "og:title", content: "صالون عمار الجوهر" },
       { property: "og:description", content: "حجز دور ونادي VIP – הזמנת תור ומועדון VIP" },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },
-      { name: "twitter:site", content: "@Lovable" },
     ],
     links: [
-      {
-        rel: "stylesheet",
-        href: appCss,
-      },
+      { rel: "stylesheet", href: appCss },
+      { rel: "manifest", href: "/manifest.webmanifest" },
+      { rel: "apple-touch-icon", href: "/apple-touch-icon.png" },
+      { rel: "icon", href: "/icon.svg", type: "image/svg+xml" },
       { rel: "icon", href: "/favicon.ico", type: "image/x-icon" },
       { rel: "preconnect", href: "https://fonts.googleapis.com" },
-      { rel: "stylesheet", href: "https://fonts.googleapis.com/css2?family=Reem+Kufi:wght@500;700&family=Rubik:wght@400;500;700;800&display=swap" },
+      {
+        rel: "stylesheet",
+        href: "https://fonts.googleapis.com/css2?family=Reem+Kufi:wght@500;700&family=Rubik:wght@400;500;700;800&display=swap",
+      },
+    ],
+    scripts: [
+      {
+        src: "https://cdn.onesignal.com/sdks/web/v16/OneSignalSDK.page.js",
+        defer: true,
+      },
     ],
   }),
   shellComponent: RootShell,
@@ -126,18 +144,45 @@ function RootShell({ children }: { children: ReactNode }) {
 function RootComponent() {
   const { queryClient } = Route.useRouteContext();
 
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+
+    initOneSignal();
+
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {});
+
+      const onSwMessage = (event: MessageEvent) => {
+        if (
+          event.data &&
+          typeof event.data === "object" &&
+          (event.data as { type?: string }).type === "PLAY_SALON_RINGTONE"
+        ) {
+          void playRingtoneAlert();
+        }
+      };
+      navigator.serviceWorker.addEventListener("message", onSwMessage);
+      return () => navigator.serviceWorker.removeEventListener("message", onSwMessage);
+    }
+    return undefined;
+  }, []);
+
   return (
     <QueryClientProvider client={queryClient}>
       {/* Required: nested routes render here. Removing <Outlet /> breaks all child routes. */}
       <I18nProvider>
-        <Header />
-        <main className="min-h-[70vh]">
-          <Outlet />
-        </main>
-        <Footer />
-        <BottomNav />
-        <WhatsAppFab />
-        <Toaster position="top-center" />
+        <CustomerSessionProvider>
+          <OfflineIndicator />
+          <Header />
+          <main className="min-h-[70vh]">
+            <Outlet />
+          </main>
+          <Footer />
+          <BottomNav />
+          <WhatsAppFab />
+          <OnboardingModal />
+          <Toaster position="top-center" />
+        </CustomerSessionProvider>
       </I18nProvider>
     </QueryClientProvider>
   );
