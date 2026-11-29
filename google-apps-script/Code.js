@@ -102,6 +102,9 @@ COLUMNS[TABS.APPOINTMENTS] = [
   { key: "notes", label: "הערות" },
   { key: "stamped", label: "הוחתם ב-VIP" },
   { key: "calendar_event_id", label: "מזהה אירוע ביומן גוגל" },
+  { key: "reminded_24h", label: "תזכורת_24ש_נשלחה" },
+  { key: "reminded_2h", label: "תזכורת_שעתיים_נשלחה" },
+  { key: "webhook_message_id", label: "מזהה_הודעה" },
   { key: "created_at", label: "נוצר בתאריך" },
   { key: "updated_at", label: "עודכן בתאריך" },
 ];
@@ -179,6 +182,7 @@ var SETTINGS_META_HE = {
   vip_reward_ar: { name: "תיאור הטבת VIP (ערבית)", valueDisplay: "حلاقة مجانية" },
   vip_reward_he: { name: "תיאור הטבת VIP (עברית)", valueDisplay: "תספורת חינם" },
   calendar_id: { name: "מזהה יומן גוגל (primary ליומן הראשי)", valueDisplay: "primary" },
+  make_webhook_url: { name: "כתובת Make.com Webhook להודעות ותזכורות", valueDisplay: "" },
 };
 
 /* ==========================================================================
@@ -208,7 +212,7 @@ function setupSheets() {
       return c.label;
     });
 
-    if (sheet.getLastRow() === 0) {
+    if (sheet.getLastRow() === 0 || sheet.getLastRow() === 1) {
       sheet.getRange(1, 1, 1, labels.length).setValues([labels]);
       sheet
         .getRange(1, 1, 1, labels.length)
@@ -217,15 +221,22 @@ function setupSheets() {
         .setFontColor("#ffffff")
         .setHorizontalAlignment("right");
       sheet.setFrozenRows(1);
-    } else if (sheet.getLastRow() === 1) {
-      sheet.getRange(1, 1, 1, labels.length).setValues([labels]);
-      sheet
-        .getRange(1, 1, 1, labels.length)
-        .setFontWeight("bold")
-        .setBackground("#1f2937")
-        .setFontColor("#ffffff")
-        .setHorizontalAlignment("right");
-      sheet.setFrozenRows(1);
+    } else {
+      // שדרוג גיליון קיים: הוספת עמודות חסרות בסוף שורת הכותרת בלי למחוק נתונים
+      var currentHeaders = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0].map(String);
+      var missingLabels = labels.filter(function (lbl) {
+        return currentHeaders.indexOf(lbl) === -1;
+      });
+      if (missingLabels.length > 0) {
+        var startCol = currentHeaders.length + 1;
+        var headerRange = sheet.getRange(1, startCol, 1, missingLabels.length);
+        headerRange.setValues([missingLabels]);
+        headerRange
+          .setFontWeight("bold")
+          .setBackground("#1f2937")
+          .setFontColor("#ffffff")
+          .setHorizontalAlignment("right");
+      }
     }
   });
 
@@ -237,15 +248,31 @@ function setupSheets() {
     }
   });
 
-  // הגדרות מערכת נעולות (Version 2.0)
+  // הגדרות מערכת נעולות (Version 2.0) + מפתחות אינטגרציה
   var settingsSheet = ss.getSheetByName(TABS.SETTINGS);
+  var allSettingKeys = Object.keys(SETTINGS_META_HE);
   if (settingsSheet.getLastRow() <= 1) {
-    var settingsRows = Object.keys(BUSINESS_RULES).map(function (k) {
-      var meta = SETTINGS_META_HE[k] || { name: k, valueDisplay: String(BUSINESS_RULES[k]) };
-      var isLocked = k !== "calendar_id" ? "כן" : "לא";
+    var settingsRows = allSettingKeys.map(function (k) {
+      var meta = SETTINGS_META_HE[k] || { name: k, valueDisplay: "" };
+      var isLocked = k !== "calendar_id" && k !== "make_webhook_url" ? "כן" : "לא";
       return [k, meta.name, meta.valueDisplay, isLocked, nowStr];
     });
     settingsSheet.getRange(2, 1, settingsRows.length, COLUMNS[TABS.SETTINGS].length).setValues(settingsRows);
+  } else {
+    var existingSettings = readTable_(TABS.SETTINGS);
+    var hasWebhookRow = findOne_(existingSettings, function (r) {
+      return String(r.key) === "make_webhook_url";
+    });
+    if (!hasWebhookRow) {
+      var whMeta = SETTINGS_META_HE.make_webhook_url;
+      appendRow_(TABS.SETTINGS, {
+        key: "make_webhook_url",
+        name_he: whMeta.name,
+        value: "",
+        locked: false,
+        updated_at: nowStr,
+      });
+    }
   }
 
   // שירותים (לגברים וילדים בלבד)
@@ -487,6 +514,12 @@ function dispatchAction_(action, payload, token) {
     case "setupSheets":
       requireAdmin_(token);
       return setupSheets();
+    case "processScheduledReminders":
+      requireAdmin_(token);
+      return processScheduledReminders();
+    case "testMakeWebhook":
+      requireAdmin_(token);
+      return testMakeWebhook();
 
     default:
       throw new Error("UNKNOWN_ACTION: " + action);
@@ -677,12 +710,21 @@ function bookAppointment_(payload) {
       notes: notes,
       stamped: false,
       calendar_event_id: "",
+      reminded_24h: false,
+      reminded_2h: false,
+      webhook_message_id: "",
       created_at: nowIso,
       updated_at: nowIso,
     };
 
     // יצירת אירוע ביומן גוגל של עמאר
     apptObj.calendar_event_id = createCalendarEvent_(apptObj, customer, svc, selectedProducts);
+
+    // שליחת התראה מיידית ל-Make.com (לעמאר וללקוח) ללא חסימת ההזמנה במקרה של תקלת רשת
+    var whMsgId = notifyMakeBooking_(apptObj, customer, svc, selectedProducts);
+    if (whMsgId) {
+      apptObj.webhook_message_id = whMsgId;
+    }
 
     appendRow_(TABS.APPOINTMENTS, apptObj);
     logActivity_(
@@ -979,6 +1021,11 @@ function adminSetStatus_(admin, appointmentId, newStatus) {
         if (stamps === BUSINESS_RULES.vip_threshold) {
           logActivity_("פתיחת הטבת VIP", appt.id, "מערכת", customer.full_name);
         }
+        notifyMakeStatus_(appt, normalizedStatus, customer, service, {
+          completed_visits: nextVisits,
+          stamps: Math.min(stamps, BUSINESS_RULES.vip_threshold),
+          reward_available: stamps >= BUSINESS_RULES.vip_threshold,
+        });
         return {
           completed_visits: nextVisits,
           reward_available: stamps >= BUSINESS_RULES.vip_threshold,
@@ -988,6 +1035,7 @@ function adminSetStatus_(admin, appointmentId, newStatus) {
 
     updateRowByField_(TABS.APPOINTMENTS, "id", appt.id, patch);
     logActivity_("עדכון סטטוס: " + (STATUS_TO_HE[normalizedStatus] || normalizedStatus), appt.id, admin.email, "");
+    notifyMakeStatus_(appt, normalizedStatus, customer, service, null);
     return { status: normalizedStatus };
   } finally {
     lock.releaseLock();
@@ -1218,7 +1266,13 @@ function getColumnMap_(tabName) {
 
 function serializeCell_(tabName, key, val) {
   if (val === undefined || val === null) return "";
-  if (key === "active" || key === "stamped" || key === "locked") {
+  if (
+    key === "active" ||
+    key === "stamped" ||
+    key === "locked" ||
+    key === "reminded_24h" ||
+    key === "reminded_2h"
+  ) {
     return toBool_(val) ? "כן" : "לא";
   }
   if (tabName === TABS.APPOINTMENTS && key === "status") {
@@ -1234,7 +1288,13 @@ function serializeCell_(tabName, key, val) {
 }
 
 function deserializeCell_(tabName, key, val) {
-  if (key === "active" || key === "stamped" || key === "locked") {
+  if (
+    key === "active" ||
+    key === "stamped" ||
+    key === "locked" ||
+    key === "reminded_24h" ||
+    key === "reminded_2h"
+  ) {
     return toBool_(val);
   }
   if (tabName === TABS.APPOINTMENTS && key === "status") {
@@ -1494,3 +1554,320 @@ function toBool_(v) {
 function jsonResponse_(obj) {
   return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
 }
+
+/* ==========================================================================
+   8. חיבור Make.com Webhook, התראות לעמאר (+972525887877) ותזכורות (24ש + 2ש)
+   ========================================================================== */
+
+/**
+ * מתקין טריגר אוטומטי להרצת processScheduledReminders כל 15 דקות (ללא כפילויות).
+ * יש להריץ פונקציה זו פעם אחת מתוך עורך Apps Script.
+ */
+function installReminderTrigger() {
+  var triggers = ScriptApp.getProjectTriggers();
+  triggers.forEach(function (tr) {
+    if (tr.getHandlerFunction() === "processScheduledReminders") {
+      ScriptApp.deleteTrigger(tr);
+    }
+  });
+  ScriptApp.newTrigger("processScheduledReminders").timeBased().everyMinutes(15).create();
+  logActivity_("התקנת טריגר תזכורות", "", "מערכת", "הוגדר טריגר בדיקת תזכורות אוטומטי כל 15 דקות");
+  return { ok: true, intervalMinutes: 15 };
+}
+
+/**
+ * פונקציית בדיקה מהירה לוודא שחיבור ה-Webhook של Make.com תקין.
+ */
+function testMakeWebhook() {
+  var url = getMakeWebhookUrl_();
+  if (!url) {
+    throw new Error("MAKE_WEBHOOK_URL_NOT_CONFIGURED");
+  }
+  var res = sendMakeWebhook_("webhook_test", {
+    barber_whatsapp: BUSINESS_RULES.whatsapp,
+    message_he: "בדיקת חיבור מערכת התורים של מספרת עמאר אלג'והר מול Make.com עברה בהצלחה.",
+    message_ar: "اختبار ربط نظام الحجوزات لصالون عمار الجوهر مع Make.com تم بنجاح.",
+  });
+  Logger.log("Make Webhook Test Result: " + JSON.stringify(res));
+  return res;
+}
+
+/**
+ * רץ כל 15 דקות (דרך הטריגר): סורק את "יומן תורים", מאתר תורים פעילים (ממתין/אושר)
+ * בטווח 24 שעות לפני התור ובטווח שעתיים לפני התור, שולח ל-Make ומסמן דגלים למניעת כפילויות.
+ */
+function processScheduledReminders() {
+  var webhookUrl = getMakeWebhookUrl_();
+  if (!webhookUrl) {
+    return { skipped: true, reason: "MAKE_WEBHOOK_URL_NOT_CONFIGURED" };
+  }
+
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    return { skipped: true, reason: "LOCK_BUSY" };
+  }
+
+  try {
+    var appts = readTable_(TABS.APPOINTMENTS);
+    var customers = indexBy_(readTable_(TABS.CUSTOMERS), "id");
+    var services = indexBy_(readTable_(TABS.SERVICES), "id");
+    var nowMs = Date.now();
+    var sent24 = 0;
+    var sent2 = 0;
+
+    appts.forEach(function (a) {
+      if (a.status !== "PENDING" && a.status !== "CONFIRMED") return;
+      var startMs = new Date(a.starts_at).getTime();
+      if (!startMs || startMs <= nowMs) return;
+
+      var hoursUntil = (startMs - nowMs) / 3600000;
+      var customer = customers[a.customer_id] || {
+        full_name: a.customer_name,
+        phone: a.customer_phone,
+        member_no: "",
+        language: a.language || "ar",
+        completed_visits: 0,
+        rewards_redeemed: 0,
+      };
+      var service = services[a.service_id] || {
+        name_he: a.service_name_he || "תספורת",
+        name_ar: a.service_name_he || "حلاقة",
+      };
+
+      // חלון תזכורת 24 שעות לפני התור (22–25 שעות לפני)
+      if (!toBool_(a.reminded_24h) && hoursUntil <= 25 && hoursUntil >= 22) {
+        var res24 = sendMakeWebhook_(
+          "reminder_24h",
+          buildWebhookPayload_(a, customer, service, [], "reminder_24h", null)
+        );
+        if (res24.sent) {
+          var patch24 = { reminded_24h: true, updated_at: new Date().toISOString() };
+          if (res24.messageId) patch24.webhook_message_id = res24.messageId;
+          updateRowByField_(TABS.APPOINTMENTS, "id", a.id, patch24);
+          logActivity_("שליחת תזכורת 24 שעות", a.id, "Make.com", customer.full_name + " · #" + a.code);
+          sent24++;
+        }
+      }
+
+      // חלון תזכורת שעתיים לפני התור (1.5–2.5 שעות לפני)
+      if (!toBool_(a.reminded_2h) && hoursUntil <= 2.5 && hoursUntil >= 1.4) {
+        var res2 = sendMakeWebhook_(
+          "reminder_2h",
+          buildWebhookPayload_(a, customer, service, [], "reminder_2h", null)
+        );
+        if (res2.sent) {
+          var patch2 = { reminded_2h: true, updated_at: new Date().toISOString() };
+          if (res2.messageId) patch2.webhook_message_id = res2.messageId;
+          updateRowByField_(TABS.APPOINTMENTS, "id", a.id, patch2);
+          logActivity_("שליחת תזכורת שעתיים", a.id, "Make.com", customer.full_name + " · #" + a.code);
+          sent2++;
+        }
+      }
+    });
+
+    return { ok: true, sent24h: sent24, sent2h: sent2 };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function getMakeWebhookUrl_() {
+  var propUrl = PropertiesService.getScriptProperties().getProperty("MAKE_WEBHOOK_URL");
+  if (propUrl && String(propUrl).trim()) {
+    return String(propUrl).trim();
+  }
+  var rows = readTable_(TABS.SETTINGS);
+  var whRow = findOne_(rows, function (r) {
+    return String(r.key) === "make_webhook_url";
+  });
+  return whRow && whRow.value ? String(whRow.value).trim() : "";
+}
+
+function notifyMakeBooking_(appt, customer, service, selectedProducts) {
+  try {
+    var payload = buildWebhookPayload_(appt, customer, service, selectedProducts, "appointment_created", null);
+    var res = sendMakeWebhook_("appointment_created", payload);
+    return res.messageId || "";
+  } catch (err) {
+    logActivity_("שגיאת Webhook (תור חדש)", appt.id, "מערכת", String(err));
+    return "";
+  }
+}
+
+function notifyMakeStatus_(appt, status, customer, service, vipInfo) {
+  try {
+    var eventType =
+      status === "CANCELLED" || status === "NO_SHOW"
+        ? "appointment_cancelled"
+        : vipInfo && vipInfo.reward_available
+          ? "vip_reward_unlocked"
+          : "appointment_status_changed";
+    var payload = buildWebhookPayload_(appt, customer, service, [], eventType, vipInfo);
+    payload.appointment.status = status;
+    payload.appointment.status_he = STATUS_TO_HE[status] || status;
+    var res = sendMakeWebhook_(eventType, payload);
+    if (res.messageId) {
+      updateRowByField_(TABS.APPOINTMENTS, "id", appt.id, { webhook_message_id: res.messageId });
+    }
+  } catch (err) {
+    logActivity_("שגיאת Webhook (שינוי סטטוס)", appt.id, "מערכת", String(err));
+  }
+}
+
+function buildWebhookPayload_(appt, customer, service, selectedProducts, eventType, vipInfo) {
+  var startDt = new Date(appt.starts_at);
+  var dayStr = formatDateIsrael_(startDt);
+  var timeStr = formatTimeIsrael_(startDt);
+  var svcHe = (service && service.name_he) || appt.service_name_he || "תספורת";
+  var svcAr = (service && service.name_ar) || svcHe;
+  var custName = (customer && customer.full_name) || appt.customer_name || "";
+  var custPhone = cleanPhone_((customer && customer.phone) || appt.customer_phone || "");
+  var lang = (customer && customer.language) || appt.language || "ar";
+  var totalPrice = Number(appt.price || 0) + Number(appt.products_total || 0);
+
+  var msgs = buildBilingualMessages_(
+    eventType,
+    custName,
+    custPhone,
+    appt.code,
+    dayStr,
+    timeStr,
+    svcHe,
+    svcAr,
+    totalPrice,
+    customer ? Number(customer.member_no || 0) : 0,
+    vipInfo
+  );
+
+  return {
+    event: eventType,
+    barber_whatsapp: BUSINESS_RULES.whatsapp,
+    barber_phone_e164: BUSINESS_RULES.whatsapp,
+    location: BUSINESS_RULES.location,
+    timezone: BUSINESS_RULES.timezone,
+    customer: {
+      id: (customer && customer.id) || appt.customer_id || "",
+      name: custName,
+      phone: custPhone,
+      phone_e164: toE164Israel_(custPhone),
+      member_no: customer ? Number(customer.member_no || 0) : 0,
+      language: lang,
+      completed_visits: customer ? Number(customer.completed_visits || 0) : 0,
+      rewards_redeemed: customer ? Number(customer.rewards_redeemed || 0) : 0,
+    },
+    appointment: {
+      id: appt.id,
+      code: appt.code,
+      day: dayStr,
+      time: timeStr,
+      starts_at: appt.starts_at,
+      ends_at: appt.ends_at,
+      duration_min: Number(appt.duration_min || BUSINESS_RULES.default_duration_min),
+      service_name_he: svcHe,
+      service_name_ar: svcAr,
+      service_price: Number(appt.price || 0),
+      products: selectedProducts || [],
+      products_total: Number(appt.products_total || 0),
+      total_price: totalPrice,
+      status: appt.status,
+      status_he: STATUS_TO_HE[appt.status] || appt.status,
+      notes: appt.notes || "",
+      calendar_event_id: appt.calendar_event_id || "",
+    },
+    vip: vipInfo || null,
+    message_he: msgs.customer_he,
+    message_ar: msgs.customer_ar,
+    message_customer: lang === "he" ? msgs.customer_he : msgs.customer_ar,
+    message_barber: msgs.barber_he,
+  };
+}
+
+function buildBilingualMessages_(
+  eventType,
+  name,
+  phone,
+  code,
+  day,
+  time,
+  svcHe,
+  svcAr,
+  totalPrice,
+  memberNo,
+  vipInfo
+) {
+  if (eventType === "reminder_24h") {
+    return {
+      customer_he:
+        "היי " + name + " ✂️ תזכורת ממספרת עמאר אלג'והר: יש לך תור מחר (" + day + ") בשעה " + time + " לשירות " + svcHe + " (קוד #" + code + "). מחכים לך בטייבה!",
+      customer_ar:
+        "مرحباً " + name + " ✂️ تذكير من صالون عمار الجوهر: موعدك غداً (" + day + ") الساعة " + time + " لخدمة " + svcAr + " (رقم الدور #" + code + "). أهلاً وسهلاً بك!",
+      barber_he: "תזכורת 24ש נשלחה ללקוח " + name + " (" + phone + ") לתור מחר ב-" + time,
+    };
+  }
+  if (eventType === "reminder_2h") {
+    return {
+      customer_he:
+        "היי " + name + " 💈 עוד שעתיים התור שלך אצל עמאר אלג'והר! היום (" + day + ") בשעה " + time + " — " + svcHe + " (קוד #" + code + ").",
+      customer_ar:
+        "مرحباً " + name + " 💈 بعد ساعتين موعدك في صالون عمار الجوهر! اليوم (" + day + ") الساعة " + time + " — " + svcAr + " (رقم الدور #" + code + ").",
+      barber_he: "תזכורת שעתיים נשלחה ללקוח " + name + " (" + phone + ") לתור היום ב-" + time,
+    };
+  }
+  if (eventType === "appointment_cancelled") {
+    return {
+      customer_he: "היי " + name + "، התור שלך בתאריך " + day + " בשעה " + time + " (#" + code + ") בוטל. נשמח לראותך בפעם אחרת!",
+      customer_ar: "مرحباً " + name + "، تم إلغاء دورك بتاريخ " + day + " الساعة " + time + " (#" + code + "). نتشرف بزيارتك في موعد آخر!",
+      barber_he: "❌ ביטול תור: " + name + " (" + phone + ") · " + day + " " + time + " · " + svcHe + " (#" + code + ")",
+    };
+  }
+  if (eventType === "vip_reward_unlocked" && vipInfo) {
+    return {
+      customer_he:
+        "🎉 מזל טוב " + name + "! השלמת 10 ביקורים במספרת עמאר אלג'והר ונפתחה לך הטבת VIP: תספורת חינם (חבר #" + memberNo + ")!",
+      customer_ar:
+        "🎉 مبروك " + name + "! أكملت 10 زيارات في صالون عمار الجوهر وانفتحت لك هدية VIP: حلاقة مجانية (عضوية #" + memberNo + ")!",
+      barber_he: "🎉 הטבת VIP נפתחה ללקוח " + name + " (" + phone + ") — חבר #" + memberNo,
+    };
+  }
+  return {
+    customer_he:
+      "היי " + name + " ✅ התור שלך במספרת עמאר אלג'והר נקבע! " + day + " בשעה " + time + " · " + svcHe + " (" + totalPrice + " ₪) · קוד #" + code + " · חבר VIP #" + memberNo,
+    customer_ar:
+      "مرحباً " + name + " ✅ تم تأكيد حجزك في صالون عمار الجوهر! " + day + " الساعة " + time + " · " + svcAr + " (" + totalPrice + " ₪) · رقم الدور #" + code + " · رقم العضوية #" + memberNo,
+    barber_he:
+      "✂️ תור חדש באתר! לקוח: " + name + " (" + phone + ") · " + day + " " + time + " · " + svcHe + " (" + totalPrice + " ₪) · קוד #" + code,
+  };
+}
+
+function sendMakeWebhook_(eventType, payload) {
+  var url = getMakeWebhookUrl_();
+  if (!url) return { sent: false, reason: "NO_URL" };
+
+  var body = Object.assign({ event: eventType, sent_at: new Date().toISOString() }, payload || {});
+  var resp = UrlFetchApp.fetch(url, {
+    method: "post",
+    contentType: "application/json",
+    payload: JSON.stringify(body),
+    muteHttpExceptions: true,
+  });
+  var code = resp.getResponseCode();
+  var text = resp.getContentText() || "";
+  var msgId = "";
+  try {
+    var parsed = JSON.parse(text);
+    msgId = parsed.message_id || parsed.messageId || parsed.id || "";
+  } catch (e) {
+    // Make default webhook response is often plain text "Accepted"
+    if (text && text.length < 80) msgId = text.trim();
+  }
+  return { sent: code >= 200 && code < 300, statusCode: code, messageId: String(msgId || "") };
+}
+
+function toE164Israel_(phone) {
+  var cleaned = cleanPhone_(phone);
+  if (/^05\d{8}$/.test(cleaned)) {
+    return "+972" + cleaned.slice(1);
+  }
+  return cleaned;
+}
+
